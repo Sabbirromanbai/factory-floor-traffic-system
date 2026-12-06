@@ -20,7 +20,7 @@
 import { Junction, Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { notFound } from '../lib/errors';
-import { ALL_RED_SIGNALS, JunctionEngine } from '../engine/engine';
+import { ALL_RED_SIGNALS, JunctionEngine, signalsForPhase } from '../engine/engine';
 import {
   AuditDraft,
   CommandInput,
@@ -31,6 +31,7 @@ import {
   SignalState,
   TelemetryInput,
   TelemetryOutcome,
+  axisOf,
 } from '../engine/types';
 import { controllerAckDelayMs, loadEngineConfig, tickIntervalMs } from '../config';
 
@@ -74,7 +75,7 @@ function isValidPendingCommand(value: unknown): boolean {
   if (value === null) return true;
   if (!isRecord(value)) return false;
   return Number.isSafeInteger(value.id) && value.id > 0 &&
-    isFiniteNumber(value.sentAt) && isFiniteNumber(value.deadline) &&
+    isFiniteNumber(value.sentAt) && value.sentAt >= 0 && isFiniteNumber(value.deadline) &&
     value.deadline >= value.sentAt && signalsAreSafe(value.signals);
 }
 
@@ -82,6 +83,39 @@ function isValidPendingCommand(value: unknown): boolean {
  * Validate the complete persisted shape before recovery. Treat JSON from the
  * database as untrusted: a partially written/old/malformed snapshot must
  * enter FAIL_SAFE rather than reaching engine code that assumes typed fields.
+ *
+ * Beyond shape, this checks the cross-field invariants the engine itself
+ * maintains on every state it produces, so a snapshot that is well-typed
+ * but internally inconsistent is also rejected:
+ *  - desired signals are exactly the phase's signals (or ALL_RED under
+ *    the all-red override);
+ *  - a pending command always carries exactly the current desired
+ *    signals (commands are issued atomically with the desired change);
+ *  - per-direction queues have unique vehicle IDs, strictly increasing
+ *    sequence numbers, and no item above lastSequence; firstWaitingAt
+ *    marks the start of the current waiting streak, so it is set iff
+ *    the queue is non-empty and never after the oldest queued arrival;
+ *  - GREEN phases carry no phase deadline / transition target and have
+ *    a greenSince; timed phases (YELLOW / ALL_RED) always have one;
+ *  - manual/emergency holds sit on the axis of their direction;
+ *  - DEGRADED / FAIL_SAFE are exactly the modes with the all-red
+ *    override set and a recorded divergence reason.
+ *
+ * Invariants deliberately NOT checked, because they cannot be safely
+ * inferred from the code or protocol:
+ *  - firstWaitingAt need NOT equal the oldest queued vehicle's
+ *    arrivedAt: it records when the current non-empty streak began,
+ *    and that vehicle may already have cleared.
+ *  - targetAxis may be null in ALL_RED / YELLOW snapshots and need not
+ *    differ from currentGreenAxis (the FAIL_SAFE fallback targets
+ *    NORTH_SOUTH from a NORTH_SOUTH start); recoverAfterRestart
+ *    normalises a missing target instead of rejecting the snapshot.
+ *  - a pending command's deadline is only checked against its sentAt:
+ *    the exact offset is the configured ackTimeoutMs, which is an
+ *    environment value, not a state invariant.
+ *  - whether `actual` truly matches the physical lamps can never be
+ *    validated locally — that is what actualConfirmed / controller ACKs
+ *    are for.
  */
 export function isSafeRecoveredState(state: unknown): state is JunctionState {
   if (!isRecord(state)) return false;
@@ -91,42 +125,97 @@ export function isSafeRecoveredState(state: unknown): state is JunctionState {
   if (!VALID_AXES.includes(s.currentGreenAxis)) return false;
   if (s.targetAxis !== null && !VALID_AXES.includes(s.targetAxis)) return false;
   if (!isNullableTimestamp(s.phaseEndsAt) || !isNullableTimestamp(s.greenSince)) return false;
+  if ((s.phaseEndsAt !== null && s.phaseEndsAt < 0) ||
+      (s.greenSince !== null && s.greenSince < 0)) return false;
   if (!signalsAreSafe(s.desired) || !signalsAreSafe(s.actual)) return false;
+  if (typeof s.actualConfirmed !== 'boolean') return false;
   if (typeof s.desiredOverrideAllRed !== 'boolean') return false;
   if (s.desiredOverrideAllRed && DIRECTIONS.some((d) => s.desired[d] !== 'RED')) return false;
 
+  // desired is a pure function of phase + override in every engine path.
+  const expectedDesired = s.desiredOverrideAllRed
+    ? ALL_RED_SIGNALS
+    : signalsForPhase(s.phase);
+  if (DIRECTIONS.some((d) => s.desired[d] !== expectedDesired[d])) return false;
+
+  // Phase timing fields: GREEN phases are untimed and targetless; timed
+  // phases always carry their deadline.
+  const isGreenPhase = s.phase === 'NS_GREEN' || s.phase === 'EW_GREEN';
+  if (isGreenPhase && (s.phaseEndsAt !== null || s.targetAxis !== null || s.greenSince === null)) {
+    return false;
+  }
+  if (!isGreenPhase && s.phaseEndsAt === null) return false;
+
   if (!isRecord(s.queues) || !isRecord(s.firstWaitingAt) || !isRecord(s.lastSequence)) return false;
+  if (!isFiniteNumber(s.updatedAt) || s.updatedAt < 0) return false;
   for (const d of DIRECTIONS) {
     if (!Array.isArray(s.queues[d])) return false;
+    if (!Number.isSafeInteger(s.lastSequence[d]) || s.lastSequence[d] < -1) return false;
+    if (!isNullableTimestamp(s.firstWaitingAt[d])) return false;
+    if (s.firstWaitingAt[d] !== null && (s.firstWaitingAt[d] < 0 || s.firstWaitingAt[d] > s.updatedAt)) {
+      return false;
+    }
+    const seenVehicleIds = new Set<string>();
+    let previousSequence = Number.NEGATIVE_INFINITY;
     for (const item of s.queues[d]) {
       if (!isRecord(item) || typeof item.vehicleId !== 'string' || item.vehicleId.length === 0) return false;
       if (!VALID_VEHICLE_TYPES.includes(item.vehicleType) ||
           !isFiniteNumber(item.arrivedAt) || !Number.isSafeInteger(item.sequenceNo)) return false;
+      if (seenVehicleIds.has(item.vehicleId)) return false; // one entry per vehicle per direction
+      seenVehicleIds.add(item.vehicleId);
+      // Applied telemetry is sequence-ordered: queue order is arrival
+      // order, and no queued item can sit above the last applied value.
+      if (item.sequenceNo <= previousSequence || item.sequenceNo > s.lastSequence[d]) return false;
+      previousSequence = item.sequenceNo;
+      if (item.arrivedAt < 0 || item.arrivedAt > s.updatedAt) return false;
     }
-    if (!isFiniteNumber(s.lastSequence[d]) || !isNullableTimestamp(s.firstWaitingAt[d])) return false;
     if (s.queues[d].length === 0 && s.firstWaitingAt[d] !== null) return false;
     if (s.queues[d].length > 0 && s.firstWaitingAt[d] === null) return false;
+    // firstWaitingAt starts the current waiting streak, so it can never
+    // be later than the oldest vehicle still queued.
+    if (s.queues[d].length > 0 &&
+        s.firstWaitingAt[d] > Math.min(...s.queues[d].map((item: any) => item.arrivedAt))) {
+      return false;
+    }
   }
 
   if (!isValidPendingCommand(s.pendingCommand)) return false;
   if (!Number.isSafeInteger(s.commandSeq) || s.commandSeq < 0 ||
       !Number.isSafeInteger(s.divergenceCount) || s.divergenceCount < 0) return false;
   if (s.pendingCommand && s.pendingCommand.id > s.commandSeq) return false;
+  // A pending command is issued atomically with the desired change, so
+  // its signals are always exactly the current desired signals.
+  if (s.pendingCommand &&
+      DIRECTIONS.some((d) => s.pendingCommand.signals[d] !== s.desired[d])) return false;
   if (typeof s.controllerOnline !== 'boolean' || !isNullableTimestamp(s.lastAckAt) ||
-      !isFiniteNumber(s.updatedAt)) return false;
+      (s.lastAckAt !== null && s.lastAckAt < 0)) return false;
 
   if (s.manual !== null) {
     if (!isRecord(s.manual) || !VALID_AXES.includes(s.manual.axis) ||
         !DIRECTIONS.includes(s.manual.direction) || !isFiniteNumber(s.manual.requestedAt) ||
         !isFiniteNumber(s.manual.expiresAt) || s.manual.expiresAt < s.manual.requestedAt) return false;
+    if (axisOf(s.manual.direction) !== s.manual.axis) return false;
+    if (s.manual.requestedAt < 0) return false;
   }
   if (s.emergency !== null) {
     if (!isRecord(s.emergency) || !DIRECTIONS.includes(s.emergency.direction) ||
-        !VALID_AXES.includes(s.emergency.axis) || typeof s.emergency.vehicleId !== 'string' ||
-        !isFiniteNumber(s.emergency.since) ||
+        !VALID_AXES.includes(s.emergency.axis) ||
+        typeof s.emergency.vehicleId !== 'string' || s.emergency.vehicleId.length === 0 ||
+        !isFiniteNumber(s.emergency.since) || s.emergency.since < 0 ||
         !['AUTOMATIC', 'MANUAL'].includes(s.emergency.previousMode)) return false;
+    if (axisOf(s.emergency.direction) !== s.emergency.axis) return false;
   }
   if (s.degradedReason !== null && typeof s.degradedReason !== 'string') return false;
+
+  // Divergence bookkeeping: DEGRADED / FAIL_SAFE are entered only via
+  // enterDegraded (which sets the override + reason together) and left
+  // only via recoverFromDivergence (which clears both together).
+  const diverged = s.mode === 'DEGRADED' || s.mode === 'FAIL_SAFE';
+  if (s.desiredOverrideAllRed !== diverged) return false;
+  if (diverged && (typeof s.degradedReason !== 'string' || s.degradedReason.length === 0)) {
+    return false;
+  }
+  if (!diverged && s.degradedReason !== null) return false;
 
   return true;
 }
@@ -167,8 +256,12 @@ export class JunctionRuntime {
    * validation: FAIL_SAFE with desired ALL_RED, an empty traffic state,
    * and a fresh ALL_RED command so the controller must re-confirm the
    * physical signals before anything else can happen. The physical
-   * state after a corrupt recovery is unknown, so actual is only
-   * trusted once that command is ACKed.
+   * state after a corrupt recovery is UNKNOWN — nothing trustworthy
+   * survived validation — so `actual` carries the ALL_RED values only
+   * as the fail-safe working assumption, explicitly flagged
+   * unconfirmed (actualConfirmed = false): the API/console must not
+   * present ALL_RED as the physical state until the fresh command
+   * below is ACKed.
    */
   private buildFailSafeFallback(name: string, controllerOnline: boolean, now: number): JunctionState {
     const config = loadEngineConfig();
@@ -180,6 +273,7 @@ export class JunctionRuntime {
     fallback.targetAxis = 'NORTH_SOUTH';
     fallback.desired = { ...ALL_RED_SIGNALS };
     fallback.actual = { ...ALL_RED_SIGNALS };
+    fallback.actualConfirmed = false;
     fallback.desiredOverrideAllRed = true;
     fallback.controllerOnline = controllerOnline;
     fallback.degradedReason =
@@ -617,9 +711,20 @@ export class JunctionRuntime {
       phaseEndsAt: state.phaseEndsAt ? new Date(state.phaseEndsAt).toISOString() : null,
       desiredSignals: state.desired,
       actualSignals: state.actual,
-      inSync: (Object.keys(state.desired) as (keyof typeof state.desired)[]).every(
-        (d) => state.desired[d] === state.actual[d],
-      ),
+      // `actualSignals` are the last controller-confirmed physical
+      // values. `actualConfirmed` says whether they may be trusted as
+      // the CURRENT physical state: false after a restart, a
+      // divergence, an OFFLINE transition or FAIL_SAFE fallback
+      // recovery, until a fresh ACK re-confirms them. `inSync` is only
+      // true when the values both match desired AND are confirmed —
+      // matching-but-stale values are not "in sync".
+      actualConfirmed: state.actualConfirmed,
+      actualStatus: state.actualConfirmed ? 'CONFIRMED' : 'UNCONFIRMED',
+      inSync:
+        state.actualConfirmed &&
+        (Object.keys(state.desired) as (keyof typeof state.desired)[]).every(
+          (d) => state.desired[d] === state.actual[d],
+        ),
       directions,
       scores: {
         NORTH_SOUTH: Math.round(this.engine.scoreAxis(state, 'NORTH_SOUTH', now) * 10) / 10,

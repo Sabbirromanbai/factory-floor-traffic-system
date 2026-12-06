@@ -89,6 +89,7 @@ export class JunctionEngine {
       greenSince: now,
       desired,
       actual: { ...desired },
+      actualConfirmed: true,
       desiredOverrideAllRed: false,
       queues: { NORTH: [], SOUTH: [], EAST: [], WEST: [] },
       firstWaitingAt: { NORTH: null, SOUTH: null, EAST: null, WEST: null },
@@ -275,6 +276,11 @@ export class JunctionEngine {
     state.divergenceCount += 1;
     state.degradedReason = reason;
     state.pendingCommand = null;
+    // A divergence means the controller did not confirm the commanded
+    // signals (timeout) or explicitly refused them (NACK): the physical
+    // state is no longer confirmed. The last confirmed values stay in
+    // `actual` as stale data until a fresh ACK re-confirms them.
+    state.actualConfirmed = false;
     if (state.divergenceCount >= 2 || wasFailSafe) {
       this.setMode(state, 'FAIL_SAFE', audits, reason);
     } else {
@@ -298,7 +304,7 @@ export class JunctionEngine {
       audits.push({
         eventType: 'FAIL_SAFE_ENTERED',
         details:
-          'Junction is FAIL_SAFE: desired state is ALL_RED and no further commands are issued until RETURN_TO_AUTOMATIC recovery or a controller ACK',
+          'Junction is FAIL_SAFE: desired state is ALL_RED and no further commands are issued until RETURN_TO_AUTOMATIC recovery re-issues the fail-safe command and the controller ACKs it',
       });
       return;
     }
@@ -640,7 +646,14 @@ export class JunctionEngine {
       case 'ACK': {
         const pending = state.pendingCommand;
         if (pending) {
+          // The controller response protocol carries no command ID: an
+          // ACK is meaningful only as the response to the one command
+          // currently outstanding, and the runtime only delivers it
+          // while that exact command is still pending (see
+          // JunctionRuntime.scheduleControllerAck). It therefore
+          // confirms exactly that command's signals — nothing else.
           state.actual = { ...pending.signals };
+          state.actualConfirmed = true;
           state.pendingCommand = null;
           audits.push({
             eventType: 'CONTROLLER_ACK',
@@ -648,10 +661,17 @@ export class JunctionEngine {
             metadata: { commandId: pending.id },
           });
         } else {
-          state.actual = { ...state.desired };
+          // An ACK with no command outstanding (stale, duplicate or
+          // spurious) confirms NOTHING: it must never copy desired into
+          // actual. Previously this branch set actual = desired, which
+          // could fabricate a confirmed physical state — worst in
+          // FAIL_SAFE, where desired is ALL_RED with no command pending
+          // and a bare ACK would have "confirmed" ALL_RED and triggered
+          // recovery on no evidence.
           audits.push({
             eventType: 'CONTROLLER_ACK',
-            details: `Controller ACK received (no command pending); actual signals confirmed as ${describeSignals(state.actual)}`,
+            details:
+              'Controller ACK received with no command pending; ignored — an ACK can only confirm the command it answers, so actual signals are unchanged',
           });
         }
         state.lastAckAt = now;
@@ -680,10 +700,14 @@ export class JunctionEngine {
       case 'OFFLINE': {
         if (state.controllerOnline) {
           state.controllerOnline = false;
+          // The confirmation channel is gone: the last confirmed values
+          // stay in `actual`, but they are stale from this moment and
+          // are only trusted again after a fresh ACK.
+          state.actualConfirmed = false;
           audits.push({
             eventType: 'CONTROLLER_OFFLINE',
             details:
-              'Controller reported OFFLINE; it will not ACK commands until it comes back online',
+              'Controller reported OFFLINE; it will not ACK commands until it comes back online, and the last confirmed actual signals are now stale (unconfirmed)',
           });
         }
         break;
@@ -859,6 +883,11 @@ export class JunctionEngine {
         details: 'Un-ACKed controller command from before the restart was discarded; a fresh command is issued instead',
       });
     }
+    // The physical signals' state during the outage is unknown: whatever
+    // `actual` held before the crash is now stale. It stays as the last
+    // confirmed values, flagged unconfirmed, until the fresh command
+    // issued below is ACKed.
+    state.actualConfirmed = false;
     if (state.phase === 'NS_YELLOW' || state.phase === 'EW_YELLOW') {
       state.phase = 'ALL_RED';
       audits.push({

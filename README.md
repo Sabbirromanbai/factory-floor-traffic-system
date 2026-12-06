@@ -119,6 +119,12 @@ ACK-timeout detection all happen there, **never inside an HTTP handler**.
    controller ACKs that exact command. Additionally, **timed phases do not
    advance while a command is unconfirmed** (ACK-gating), so the physical
    signals can never skip a clearance state even if the controller is slow.
+   Actual state is also *labelled* truthfully: `actualConfirmed` is true
+   only while the displayed actual values are backed by an ACK — after a
+   restart, divergence, OFFLINE transition or FAIL_SAFE fallback the
+   values are the last confirmed ones, flagged **UNCONFIRMED** until a
+   fresh ACK re-confirms them, and an ACK with no command outstanding
+   confirms nothing.
 5. **Queues never go below zero** — a clearance for a vehicle that is not
    queued is recorded as `NOT_QUEUED` and changes nothing.
 
@@ -226,11 +232,17 @@ append-only — nothing ever updates or deletes it.
 On startup, each junction is recovered by `engine.recoverAfterRestart()`:
 
 0. **The persisted snapshot is validated first** (structure, valid
-   phase/mode/signal values, per-direction queues, and no conflicting
-   greens). A snapshot that fails validation is **never resumed**: the
-   junction is forced to a FAIL_SAFE (ALL_RED) fallback with a fresh
-   controller command for re-confirmation, and the decision is audited
-   (`RECOVERY_STATE_INVALID`). Recovery is deterministic and idempotent.
+   phase/mode/signal values, per-direction queues, no conflicting
+   greens, plus cross-field consistency: desired↔phase, pending
+   command↔desired, queue sequence integrity, hold axis↔direction, and
+   divergence bookkeeping). A snapshot that fails validation is **never
+   resumed**: the junction is forced to a FAIL_SAFE (ALL_RED) fallback
+   with a fresh controller command for re-confirmation, and the
+   decision is audited (`RECOVERY_STATE_INVALID`). The fallback's
+   ALL_RED `actual` values are flagged **UNCONFIRMED**
+   (`actualConfirmed = false`) — they are the fail-safe working
+   assumption, not a confirmed physical state — until that command is
+   ACKed. Recovery is deterministic and idempotent.
 1. A `SYSTEM_RESTART` audit entry records the recovered mode and phase.
 2. **An un-ACKed command from before the crash is discarded**
    (`RECOVERY_COMMAND_DISCARDED`) — it may or may not have reached the PLC,
@@ -318,6 +330,29 @@ fixed minimally:
 3. **Unvalidated recovery.** A corrupt or incomplete persisted snapshot
    would be resumed unchecked. **Fix:** structural + safety validation
    on startup with a FAIL_SAFE fallback (see §3).
+4. **Unconfirmed physical state reported as fact (follow-up fix).**
+   Three paths could present signal values as the confirmed physical
+   state without a controller ACK: the FAIL_SAFE fallback assigned
+   `actual = ALL_RED` at construction; an ACK received with **no
+   command pending** copied `desired` into `actual` (in FAIL_SAFE that
+   fabricated an ALL_RED confirmation and triggered recovery on no
+   evidence); and restart recovery kept the pre-crash `actual` without
+   marking it stale. **Fix:** the state model now carries
+   `actualConfirmed`. `actual` holds the last confirmed values and is
+   flagged unconfirmed after a restart, a divergence (timeout/NACK),
+   an OFFLINE transition, or fallback recovery; only the ACK of the
+   exact pending command sets it again. A bare ACK is audited and
+   ignored. The API exposes `actualConfirmed` / `actualStatus`, and
+   `inSync` now requires confirmation as well as matching values; the
+   console shows **UNCONFIRMED** instead of IN SYNC/DIVERGED while
+   unconfirmed. Snapshot validation was also strengthened with the
+   engine's cross-field invariants (desired↔phase, pending
+   command↔desired, queue sequence integrity, hold axis↔direction,
+   mode↔override↔reason). **Open protocol question:** the controller
+   response protocol carries no command ID, so an ACK can only be tied
+   to the outstanding command by the runtime's scheduling discipline
+   (exact pending-ID + ONLINE checks); a real PLC protocol should echo
+   the command/sequence ID so the tie can be verified on the wire.
 
 ### Automated test suite (added by the safety audit)
 
@@ -333,12 +368,15 @@ cd server && npm test        # vitest run
 | Suite | Covers | Tests |
 |---|---|---|
 | `tests/engine` | State machine, clearance boundaries (before/at/after deadlines, stalled-loop), desired-vs-actual, telemetry integrity, scheduler formula/fairness/starvation, emergency & manual arbitration, engine-level recovery | 32 |
+| `tests/engine/actualConfirmation` | Confirmation semantics: ACK confirms only the pending command, bare ACK in FAIL_SAFE confirms nothing, duplicate ACK, NACK/timeout/OFFLINE unconfirming, restart re-confirmation, commanded FAIL_SAFE recovery | 9 |
 | `tests/runtime/ackRace` | ACK/NACK, OFFLINE-before-ACK, delayed ACK after timeout, superseded/unknown commands, ONLINE recovery, sequential commands, shutdown with pending timers | 9 |
+| `tests/runtime/actualConfirmation` | API-view truthfulness: FAIL_SAFE fallback, restart recovery and OFFLINE report actual as UNCONFIRMED (never in sync) until an ACK re-confirms | 4 |
+| `tests/runtime/recoveredStateValidation` | Persisted-snapshot validation: structure, cross-field invariants, genuine engine-produced states (AUTOMATIC/DEGRADED/FAIL_SAFE/recovered/queued) accepted | 18 |
 | `tests/runtime/persistence` | DB failure injection at every persistence point (telemetry, command, ACK, OFFLINE, tick, recovery, audit write, telemetry insert) with rollback + safe-retry assertions | 8 |
 | `tests/runtime/concurrency` | Concurrent bursts, 8× duplicate storm, mixed operations, chain resilience after an exception, two junctions in parallel | 5 |
 | `tests/recovery` | Restart recovery at 8 crash points (GREEN, YELLOW + pending command, emergency, manual, FAIL_SAFE, corrupt state, unsafe state, idempotency) | 8 |
 | `tests/api` | HTTP contract: validation 400s, duplicate telemetry, raw-write rejection, missing junction 404, controller simulation, history filters | 13 |
-| **Total** | | **75 passing** |
+| **Total** | | **106 passing** |
 
 Runtime/API/recovery suites run against a faithful in-memory Prisma
 fake (lazy ops, staged atomic transactions, failure injection at exact
@@ -375,7 +413,11 @@ with its queue intact and a `SYSTEM_RESTART` audit entry.
   simulated controller's behaviour. After a restart, the physical signal
   state is treated as unknown until the re-issued command is ACKed; a
   real controller protocol that cannot report its physical state would
-  keep that limitation.
+  keep that limitation. The state model represents this explicitly via
+  `actualConfirmed` (the same flag covers divergences, OFFLINE
+  transitions and FAIL_SAFE fallback recovery), but only a real
+  controller that can report or verifiably ACK its physical outputs
+  can close the gap on hardware.
 - No authentication/authorization (brief silent — see Assumptions).
 - **Timing source:** the runtime passes wall-clock epoch milliseconds
   (`Date.now()`) into the engine. Clearance durations are enforced as
