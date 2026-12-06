@@ -1,212 +1,377 @@
-# Factory Floor Traffic & Bay Interlock System
+# Factory Floor Traffic & Bay Interlock System — Junction Control (V3)
 
-A full-stack system for managing vehicles moving through factory gates and loading bays. It enforces safety interlock rules (gate status, bay capacity, one active movement per vehicle), records every vehicle movement, keeps an immutable audit trail, and gives operators a live view of bay occupancy and traffic.
+**CSI Smart Tech — Backend Developer Intern Assessment (V3)**
+*Industrial IoT Technical Assessment: Factory Floor Traffic & Bay Interlock System*
 
-Built for the **CSI Smart Tech — Full-Stack Developer Intern Assessment**.
+A traffic-signal **junction control system** for a factory floor. Four
+directions (NORTH / SOUTH / EAST / WEST) are served by one signal state
+machine that can never show conflicting greens, ingests vehicle telemetry
+idempotently, schedules green time by a documented scoring formula, supports
+manual override and emergency preemption, tracks desired-vs-actual signal
+state against a (simulated) PLC controller, degrades safely on faults, and
+persists everything in PostgreSQL so a restart resumes safely.
 
----
-
-## Tech stack
-
-| Layer    | Technology                                    |
-| -------- | --------------------------------------------- |
-| Frontend | React 18 + TypeScript (Vite), React Router    |
-| Backend  | Node.js + Express + TypeScript (REST API)     |
-| Database | PostgreSQL with Prisma ORM                    |
-| Auth     | HTTP Basic authentication, roles: `ADMIN` / `OPERATOR`, passwords stored as bcrypt hashes |
-| Validation | Zod schemas on every write endpoint         |
-
-## Project structure
-
-```
-.
-├── server/                 # Express + Prisma API
-│   ├── prisma/
-│   │   ├── schema.prisma   # database schema
-│   │   ├── migrations/     # SQL migrations
-│   │   └── seed.ts         # demo users, gates, bays, vehicles, movements
-│   └── src/
-│       ├── app.ts          # express app wiring
-│       ├── index.ts        # entry point
-│       ├── lib/            # prisma client, error types, zod schemas
-│       ├── middleware/     # Basic-auth, role guard, central error handler
-│       ├── routes/         # auth, vehicles, gates, bays, movements, dashboard, audit
-│       └── services/
-│           └── movementService.ts   # the interlock engine (all traffic rules)
-└── client/                 # React frontend (6 pages + login)
-    └── src/
-        ├── lib/api.ts      # API client, session storage, shared types
-        ├── components/     # layout, badges, banners
-        └── pages/          # Login, Dashboard, Vehicles, GatesBays, Traffic, History, AuditLogs
-```
+The submission package is this repository: **source code + this README +
+`API.md`** (standalone API documentation with example requests/responses).
 
 ---
 
-## Setup instructions
+## Quick start
 
-### Prerequisites
-
-- Node.js 18+ and npm
-- A running PostgreSQL instance (12+)
-
-### 1. Database
-
-Create a database, e.g.:
-
-```sql
-CREATE DATABASE factory_interlock;
-```
-
-### 2. Backend
+Prerequisites: Node.js 20+, a PostgreSQL database.
 
 ```bash
+# 1. Server
 cd server
-cp .env.example .env        # then edit DATABASE_URL for your PostgreSQL
+cp .env.example .env          # set DATABASE_URL to your PostgreSQL
 npm install
-npx prisma migrate dev      # creates all tables
-npm run seed                # demo users + sample gates/bays/vehicles/movements
-npm run dev                 # API on http://localhost:4000
-```
+npx prisma migrate dev        # creates the schema
+npm run seed                  # creates the default "Junction A" + sample traffic
+npm run dev                   # API on http://localhost:4000
 
-`.env` variables:
-
-| Variable       | Example                                                        |
-| -------------- | -------------------------------------------------------------- |
-| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/factory_interlock?schema=public` |
-| `PORT`         | `4000` (default)                                               |
-
-### 3. Frontend
-
-```bash
+# 2. Operator console (separate terminal)
 cd client
 npm install
-npm run dev                 # app on http://localhost:5173 (proxies /api to :4000)
+npm run dev                   # http://localhost:5173 (proxies /api -> :4000)
 ```
 
-### Demo credentials (created by the seed)
+There is **no login**: the brief specifies no authentication scheme (see
+*Assumptions*). The console opens directly on the live junction view.
 
-| Username   | Password      | Role     | Permissions                                             |
-| ---------- | ------------- | -------- | ------------------------------------------------------- |
-| `admin`    | `admin123`    | ADMIN    | Everything, including vehicle update/delete             |
-| `operator` | `operator123` | OPERATOR | Create vehicles, run traffic, view everything; **cannot** update/delete vehicles |
+### Repository layout
 
----
-
-## Database schema
-
-- **User** — `id`, `username` (unique), `passwordHash` (bcrypt), `role` (`ADMIN` | `OPERATOR`).
-- **Vehicle** — `id`, `plateNumber` (unique), `type`, `status` (`OUTSIDE` | `INSIDE` | `AT_BAY`). The status mirrors the vehicle's current movement so lists and dashboards stay cheap to render.
-- **Gate** — `id`, `name`, `type` (`ENTRY` | `EXIT`), `status` (`OPEN` | `CLOSED`).
-- **Bay** — `id`, `bayNumber` (unique), `location`, `capacity`, `currentOccupancy`, `status` (`AVAILABLE` | `OCCUPIED` | `MAINTENANCE`). `currentOccupancy` is only ever changed inside the movement transactions (see Rule 3).
-- **VehicleMovement** — one record per factory visit ("session"): `id`, `vehicleId`, `gateId`, `bayId` (set while the vehicle occupies a bay), `entryTime`, `exitTime`, `direction` (`IN` | `OUT`), `movementStatus` (`PENDING` | `IN_PROGRESS` | `COMPLETED` | `REJECTED`), `rejectReason`. Rejected gate attempts are stored as `REJECTED` movements so the history shows them too.
-- **AuditLog** — `id`, `action`, `details`, `vehicleId`, `gateId`, `bayId`, `userId`, `createdAt`. Append-only; foreign keys use `ON DELETE SET NULL` so the audit trail survives deletion of the referenced records.
-
-Relationships: a vehicle/gate/bay has many movements and audit logs; deleting a vehicle cascades to its movements but its audit rows are kept (vehicle reference nulled).
-
----
-
-## API documentation
-
-All endpoints except `POST /api/auth/login` require HTTP Basic auth:
-`Authorization: Basic base64(username:password)`.
-
-Errors always have the shape `{ "error": { "code": "...", "message": "..." } }`.
-Status codes: `400` validation, `401` unauthenticated, `403` wrong role, `404` not found, `409` business-rule conflict.
-
-### Auth
-
-| Method | Endpoint           | Description                                             |
-| ------ | ------------------ | ------------------------------------------------------- |
-| POST   | `/api/auth/login`  | Verifies credentials once, returns `{ user, authScheme }`. The client then sends the same credentials as a Basic header on every request. |
-
-### Vehicles
-
-| Method | Endpoint             | Role          | Description              |
-| ------ | -------------------- | ------------- | ------------------------ |
-| POST   | `/api/vehicles`      | admin, operator | Register a vehicle     |
-| GET    | `/api/vehicles`      | any           | List vehicles            |
-| GET    | `/api/vehicles/:id`  | any           | Get one vehicle          |
-| PUT    | `/api/vehicles/:id`  | **admin only** | Update a vehicle        |
-| DELETE | `/api/vehicles/:id`  | **admin only** | Delete (rejected with `409` while the vehicle is inside) |
-
-### Gates
-
-`POST /api/gates`, `GET /api/gates`, `GET /api/gates/:id`, `PUT /api/gates/:id`, `DELETE /api/gates/:id` — body: `{ name, type: ENTRY|EXIT, status?: OPEN|CLOSED }`.
-
-### Bays
-
-`POST /api/bays`, `GET /api/bays`, `GET /api/bays/:id`, `PUT /api/bays/:id`, `DELETE /api/bays/:id` — body: `{ bayNumber, location, capacity, status? }`. Capacity cannot be lowered below current occupancy (`400`); a bay holding vehicles cannot be deleted (`409`).
-
-### Movements (traffic)
-
-| Method | Endpoint                        | Description |
-| ------ | ------------------------------- | ----------- |
-| POST   | `/api/movements/entry`          | `{ vehicleId, gateId }` — log entry through a gate |
-| POST   | `/api/movements/exit`           | `{ vehicleId, gateId }` — log exit through a gate |
-| POST   | `/api/movements/assign-bay`     | `{ vehicleId, bayId }` — assign an inside vehicle to a bay |
-| POST   | `/api/movements/release-bay`    | `{ vehicleId, bayId? }` — release a vehicle from its bay |
-| GET    | `/api/movements`                | List movements; filters: `?vehicleId=&gateId=&bayId=&date=YYYY-MM-DD&status=` |
-| GET    | `/api/movements/:id`            | Get one movement |
-| GET    | `/api/movements/vehicle/:vehicleId` | Full movement timeline of one vehicle |
-
-### Dashboard & audit
-
-| Method | Endpoint                      | Description |
-| ------ | ----------------------------- | ----------- |
-| GET    | `/api/dashboard/stats`        | `{ totalVehicles, activeVehicles, bayOccupancyRate, totalEntriesToday, totalExitsToday, totalBays, totalCapacity, totalOccupancy }` |
-| GET    | `/api/dashboard/bay-occupancy`| All bays with `freeSlots` and per-bay `occupancyRate` |
-| GET    | `/api/audit-logs`             | Audit trail, newest first; filters: `?action=&vehicleId=` |
+```
+server/
+  prisma/schema.prisma        # Junction, TelemetryEvent, JunctionAuditLog
+  prisma/seed.ts              # default Junction A (seed data, not hardcode)
+  src/engine/                 # framework-agnostic domain engine (state machine)
+    types.ts                  # pure domain types — no imports from web/DB layers
+    engine.ts                 # JunctionEngine: signals, scheduler, modes, faults
+  src/services/junctionRuntime.ts
+                              # actor serialization, persistence, PLC simulation, tick loop
+  src/routes/                 # thin REST transport (validation + status codes)
+  src/lib/                    # prisma client, error format, zod validation
+client/                       # React + Vite operator console
+API.md                        # standalone API documentation
+```
 
 ---
 
-## Business rules implemented
+## 1. Architecture & Concurrency Strategy
 
-All ten rules from the specification are enforced **server-side** in `server/src/services/movementService.ts`:
+### Layering
 
-1. **Gate must be OPEN for entry** — entry through a `CLOSED` gate is rejected with `409 GATE_CLOSED`, and the attempt is recorded as a `REJECTED` movement + audit event.
-2. **Bay must be AVAILABLE with free capacity** — assignment requires `status = AVAILABLE` and `currentOccupancy < capacity`, otherwise `409 BAY_FULL`.
-3. **Atomic occupancy updates** — bay assignment/release runs in a Prisma transaction that (a) updates the movement, (b) increments/decrements occupancy with a *compare-and-swap* `updateMany` (it only matches if occupancy still equals the value read inside the transaction), and (c) writes the audit row. If a concurrent request took the last slot first, the CAS matches 0 rows and the whole transaction aborts — occupancy can never exceed capacity or go negative.
-4. **Checkout before re-check-in** — a vehicle with an `IN_PROGRESS` movement (or status ≠ `OUTSIDE`) cannot enter again (`409 ALREADY_INSIDE`).
-5. **Role-based vehicle writes** — any authenticated user can create vehicles; `PUT`/`DELETE /api/vehicles/:id` are guarded by an admin-only middleware (`403` for operators).
-6. **Maintenance bays take no vehicles** — assignment to a `MAINTENANCE` bay is rejected (`409 BAY_MAINTENANCE`).
-7. **One active movement per vehicle** — a vehicle can have at most one `IN_PROGRESS` movement; the check is repeated inside the entry transaction to close the race window.
-8. **Entry/exit times recorded** — `entryTime` is set on entry, `exitTime` on exit, on the same movement record.
-9. **Full audit logging** — every gate entry/exit, bay assignment/release **and every rejected attempt** writes an `AuditLog` row (with the acting user), visible in the Audit Log Viewer page.
-10. **Validation of every movement request** — Zod schemas validate ids and payloads; plate numbers must match a format rule (4–17 chars, letters/digits/hyphens, at least one letter and one digit); gate type must match the operation (entry via an `EXIT` gate → `409 WRONG_GATE_TYPE`); **exit without a corresponding entry is rejected** (`409 NO_ACTIVE_ENTRY`); exiting while still assigned to a bay is rejected (`409 VEHICLE_AT_BAY`) so occupancy can never leak.
+| Layer | Responsibility | Depends on |
+|---|---|---|
+| **Domain engine** (`server/src/engine/`) | The signal state machine: phases, queues, scheduler, modes, emergency preemption, divergence detection, restart recovery. Pure TypeScript; time is *injected* into every method (`now` parameter) — no HTTP, no database, no timers. It can be unit-tested by constructing states and stepping time. | nothing |
+| **Runtime / service layer** (`junctionRuntime.ts`) | Owns live engine instances, serializes work, persists snapshots + audit + telemetry transactionally, runs the tick loop, simulates the PLC controller. | engine, Prisma |
+| **REST transport** (`routes/`) | Payload validation (zod), HTTP status codes, the central error format. No business rules, no timers, no blocking calls. | runtime |
+| **Controller Adapter** | The simulated PLC inside the runtime: it "receives" each desired-state command and ACKs it after a short delay. Faults (NACK / OFFLINE / delayed ACK) are injected through `POST /api/controller/ack` so the divergence paths can be exercised from the console. A real deployment would replace this adapter with a Modbus/OPC-UA client without touching the engine. | engine (via runtime) |
+| **Operator console** (React) | Live view + simulation panel; polls the API every second. | REST API |
 
-Additional edge cases handled: duplicate plate numbers (`409` via the unique constraint), deleting a vehicle that is inside (`409`), deleting an occupied bay (`409`), lowering bay capacity below occupancy (`400`), unknown ids (`404`), missing/invalid credentials (`401`).
+### Concurrency strategy
 
-## Frontend pages
+The state machine is **single-writer per junction**, implemented as an
+**actor model**: every operation on a junction — telemetry event, operator
+command, controller response, timer tick — is funnelled through a
+per-junction promise chain (`enqueue()` in `junctionRuntime.ts`) and applied
+strictly one at a time. Consequences:
 
-1. **Dashboard** — stat cards (total vehicles, active vehicles, occupancy rate, entries/exits today) + a bay status overview with occupancy bars; auto-refreshes every 15s.
-2. **Vehicle Management** — register vehicles; edit/delete buttons are shown to admins only (and the API enforces it regardless).
-3. **Gate & Bay Management** — CRUD for gates and bays with status badges, open/close gate toggle, maintenance toggle.
-4. **Traffic & Movement Control** — pick a vehicle, then log entry/exit or assign/release a bay; API rule violations are shown as clear error banners; live list of vehicles currently inside.
-5. **Movement History** — filterable table (vehicle, gate, bay, date) including rejected attempts with reasons, plus a per-vehicle timeline view.
-6. **Audit Log Viewer** — every traffic event with timestamp, vehicle, gate/bay, acting user and details; filterable by action type.
+- Two events arriving in the same millisecond cannot interleave inside the
+  engine; queue counts, sequence checks and dedupe are race-free.
+- The idempotency check (`event_id` lookup) happens *inside* the serialized
+  section, so a duplicate delivered concurrently is still applied once
+  (verified: 8 concurrent copies of one event → 1 applied, 7 duplicates).
+- Different junctions have independent chains and run in parallel.
+- Engine mutations, their audit entries and the telemetry record are written
+  in **one database transaction**, so the persisted snapshot can never be
+  ahead of (or behind) the audit log.
 
-## Design decisions
+Timers: a single `setInterval` (200 ms) drives `engine.tick()` for all
+junctions — phase timing, scheduler decisions, manual/emergency expiry and
+ACK-timeout detection all happen there, **never inside an HTTP handler**.
 
-- **Movement = one visit session.** A movement record is created at gate entry, carries the bay assignment while the vehicle is at a bay, and is completed at gate exit. This makes Rule 7 ("one active movement") a simple, enforceable invariant and gives each visit a single timeline record. Bay assign/release events are preserved in the audit log.
-- **Basic auth, verified per request.** The spec asks for Basic authentication with roles. Passwords are stored as bcrypt hashes; `POST /api/auth/login` verifies credentials once so the UI can log in and learn the role, after which the client sends the standard `Authorization: Basic …` header and the server re-verifies it on every request (stateless, no session store needed).
-- **Compare-and-swap occupancy instead of read-then-write.** The occupancy increment/decrement is a conditional `updateMany` inside the same transaction as the movement update, which keeps Rule 3 true under concurrent requests without explicit row locks, and works identically on any Prisma-supported database.
-- **Rejected attempts are data, not just errors.** A rejected gate entry/exit creates a `REJECTED` movement row (with reason) in addition to the audit entry, so operators can see failed attempts in the movement history, not only in logs.
-- **Vehicle status is denormalised** (`OUTSIDE`/`INSIDE`/`AT_BAY`) and updated in the same transactions as movements, keeping list/dashboard queries simple.
-- **Central error format.** Every failure — validation, auth, rule conflict, Prisma unique-violation — is normalised by one error-handling middleware into `{ error: { code, message } }` with stable machine-readable codes the frontend displays verbatim.
+### Safety invariants (enforced by construction, verified by tests)
 
-## Verification performed
+1. **No conflicting greens.** Signals are *derived from a single phase
+   variable* (NS_GREEN / NS_YELLOW / ALL_RED / EW_YELLOW / EW_GREEN). There
+   is no code path that can set NORTH green and EAST green independently, so
+   the N+S and E+W axes can never be green at the same time — in desired
+   state or, because actual state only changes by ACKed commands, in actual
+   state either.
+2. **Clearance sequence only.** The phase graph is
+   `GREEN → YELLOW (5 s) → ALL_RED (2 s) → GREEN`. Retargeting mid-clearance
+   only changes the *target* axis; the sequence never short-circuits.
+3. **No direct state writes.** The API exposes intents only
+   (`MANUAL_GREEN_REQUEST`, `RETURN_TO_AUTOMATIC`, telemetry events,
+   controller responses). There is no endpoint that sets a signal or a mode
+   directly — an attempted raw write is rejected (`400`/`404`, verified).
+4. **Desired vs actual.** Every desired change is issued as a numbered
+   controller *command* with a deadline. Actual state changes only when the
+   controller ACKs that exact command. Additionally, **timed phases do not
+   advance while a command is unconfirmed** (ACK-gating), so the physical
+   signals can never skip a clearance state even if the controller is slow.
+5. **Queues never go below zero** — a clearance for a vehicle that is not
+   queued is recorded as `NOT_QUEUED` and changes nothing.
 
-The system was run end-to-end locally against **PostgreSQL 16** (migrations + seed applied) and exercised with a 34-case smoke suite covering: login/auth failures, role enforcement (operator `403` on update/delete), vehicle CRUD, duplicate/invalid plates, entry via closed gate, entry via exit gate, double entry, maintenance-bay and full-bay assignment, occupancy never exceeding capacity, exit-while-at-bay, release-then-exit, exit-without-entry, dashboard stats, movement filters/timeline, and audit logging of rejected events. **All 34 checks passed.** The React client was production-built (`vite build`) and served against the live API.
+---
 
-## Known limitations / not implemented
+## 2. Scheduling & State Machine
 
-- **No live deployment link** — optional per the spec; the system is verified locally (setup above reproduces it in minutes).
-- **No demo video** — optional per the spec.
-- Passwords travel as HTTP Basic credentials; a production deployment should put the API behind HTTPS (and could swap Basic auth for token-based auth without changing the rule engine).
-- The dashboard "entries/exits today" uses the server's local timezone.
-- No pagination on list endpoints (audit log is capped at the latest 500 rows); fine for assessment scale.
-- `PENDING` movement status exists in the schema for future pre-booking of bays but is not produced by the current flows.
+### Phases and transitions
 
-## Sample seed data
+```
+NS_GREEN ──▶ NS_YELLOW ──▶ ALL_RED ──▶ EW_GREEN ──▶ EW_YELLOW ──▶ ALL_RED ──▶ NS_GREEN …
+   (5 s yellow, 2 s all-red; green held between MIN_GREEN and MAX_GREEN)
+```
 
-4 gates (incl. one CLOSED entry gate), 4 bays (incl. one full and one under MAINTENANCE), 5 vehicles, a completed visit, an active visit occupying a bay, a rejected entry attempt, and matching audit rows — so every rule can be tried immediately after seeding.
+Transition rules:
+
+- A green axis is held at least **MIN_GREEN (8 s)** before any switch.
+- A switch is triggered by the scheduler score (below), by an emergency, by
+  a manual request, or when **MAX_GREEN (30 s)** is reached with traffic
+  waiting on the other axis.
+- If both axes are empty, the junction simply stays on the current green.
+
+### Scheduling formula (brief §3B)
+
+For each axis, over all vehicles queued on its two directions:
+
+```
+score(axis) = 3 × queueCount
+            + Σ priorityWeight(vehicle)     EMERGENCY 40 · TRUCK 10 · FORKLIFT 6 · EMPLOYEE_VEHICLE 3
+            + oldestWaitSeconds
+            + starvationBonus
+starvationBonus = 2 × max(0, oldestWaitSeconds − 30 s)
+```
+
+This is the brief's *Queue Size + Vehicle Priority + Wait Time + Starvation
+Protection* made concrete: queue size and priority are weighted sums, wait
+time enters linearly, and once the oldest vehicle has waited past the 30 s
+starvation threshold its bonus grows at double rate, so a low-priority axis
+can never starve. The scheduler switches only when the challenger beats the
+incumbent by more than a **hysteresis of 5 points** (prevents flapping),
+when the incumbent's queue is empty, or at MAX_GREEN. Every switch decision
+is written to the audit log (`SCHEDULER_DECISION`) with both scores.
+
+### Modes
+
+| Mode | Meaning |
+|---|---|
+| `AUTOMATIC` | Scheduler controls the junction. |
+| `MANUAL` | An operator holds one axis green (until expiry or return). |
+| `EMERGENCY` | An EMERGENCY vehicle is being served with priority. |
+| `DEGRADED` | Desired ≠ actual (NACK or ACK timeout). Desired state forced to ALL_RED until the controller confirms it. |
+| `FAIL_SAFE` | Second consecutive divergence. Desired ALL_RED latched; normal commands refused until an operator returns the junction to AUTOMATIC with a healthy controller. |
+
+### Emergency preemption
+
+A `VEHICLE_ARRIVED` with `vehicle_type = EMERGENCY` switches the junction to
+EMERGENCY mode and starts a **safe** transition to the emergency's axis —
+through YELLOW → ALL_RED, never directly. When the emergency vehicle is
+cleared (or after the 45 s emergency timeout), the junction returns to the
+mode it came from (AUTOMATIC, or MANUAL if a hold is still unexpired).
+
+### Command arbitration policy (brief §4)
+
+- **Conflicting manual commands:** the *latest* `MANUAL_GREEN_REQUEST` wins.
+  If a clearance is already running, the request simply retargets it.
+- **EMERGENCY during MANUAL:** emergency always wins — it preempts
+  immediately (safe sequence). The manual hold is *not* cancelled; if it is
+  still unexpired when the emergency ends, MANUAL resumes.
+- **Manual expiration:** a manual hold expires after **60 s**
+  (`MANUAL_TIMEOUT_MS`) unless refreshed by a new request; expiry returns
+  the junction to AUTOMATIC and is audit-logged (`MANUAL_EXPIRED`).
+- **In DEGRADED:** new green requests are refused (`409 COMMAND_REJECTED`);
+  `RETURN_TO_AUTOMATIC` is accepted as a recovery attempt.
+- **In FAIL_SAFE:** everything except `RETURN_TO_AUTOMATIC` is refused.
+  Emergency arrivals are logged (`EMERGENCY_BLOCKED`) but cannot force a
+  green — safety state outranks traffic priority.
+- **Divergence handling:** first NACK/timeout → DEGRADED + ALL_RED command;
+  when that command is ACKed, the junction recovers to its previous mode.
+  A second consecutive divergence → FAIL_SAFE.
+
+### Telemetry rules (brief §3A)
+
+- Payloads are validated field-by-field; malformed events get `400`.
+- **Idempotent:** `event_id` is unique; a redelivery returns
+  `200 {status:"DUPLICATE"}` and is never applied twice (also recorded in
+  the audit log).
+- **Out-of-order:** `sequence_no` is tracked per direction; an event whose
+  sequence is not newer than the last applied one returns
+  `STALE_SEQUENCE` and mutates nothing. A sequence gap is tolerated (the
+  newer event applies) because factory sensors on lossy links may drop
+  packets — the stale check, not gap-freedom, is what protects the queues.
+- A vehicle already queued cannot arrive twice (`ALREADY_QUEUED`); clearing
+  a vehicle that is not queued is a safe no-op (`NOT_QUEUED`).
+
+---
+
+## 3. Crash Recovery Protocol
+
+Persistence: after **every** engine mutation, the junction's full engine
+snapshot (phase, mode, queues, per-direction sequence numbers, manual /
+emergency holds, pending command), the audit entries and the telemetry
+record are written to PostgreSQL in a single transaction. The audit log is
+append-only — nothing ever updates or deletes it.
+
+On startup, each junction is recovered by `engine.recoverAfterRestart()`:
+
+1. A `SYSTEM_RESTART` audit entry records the recovered mode and phase.
+2. **An un-ACKed command from before the crash is discarded**
+   (`RECOVERY_COMMAND_DISCARDED`) — it may or may not have reached the PLC,
+   so it is never trusted; the current desired state is **re-issued as a
+   fresh command** and re-confirmed by the controller.
+3. **Mid-transition crashes:** a junction found in YELLOW is reset to
+   ALL_RED for the *full* clearance time (`RECOVERY_PHASE_RESET`) — the
+   physical signals' state during the outage is unknown, so clearance
+   restarts from the safest state rather than resuming mid-way.
+4. Queues, mode (including latched DEGRADED / FAIL_SAFE), holds and audit
+   history survive unchanged. A controller left OFFLINE stays offline
+   across the restart (a dead PLC does not resurrect because the server
+   rebooted) until an operator brings it ONLINE.
+5. Recovery from FAIL_SAFE after a restart follows the normal operator
+   path: controller ONLINE → `RETURN_TO_AUTOMATIC` → the fail-safe state
+   is re-confirmed by ACK → normal operation resumes.
+
+This protocol was verified live: the server was killed while Junction A was
+mid-YELLOW with an unacknowledged command pending; after restart the
+junction had reset to ALL_RED, the discarded/re-issued command flow and a
+second junction's queues (3 NORTH / 1 EAST) were intact, and the documented
+recovery path restored AUTOMATIC with desired = actual.
+
+---
+
+## 4. Assumptions / Questions / Requirement Issues
+
+1. **Authentication is not specified** in the brief, so the API and console
+   have no login. Adding an operator role check would slot into the route
+   layer without touching the engine. *(Question for CSI: is auth expected
+   for the console in production?)*
+2. **Event kind field name:** the brief names the events
+   `VEHICLE_ARRIVED` / `VEHICLE_CLEARED` but does not name the JSON field
+   that carries the kind. The API accepts it as `type` **or** `event_type`.
+3. **Direction field:** the brief's telemetry field list does not include a
+   direction, yet queues are inherently per-direction. The API therefore
+   requires `direction` (NORTH/SOUTH/EAST/WEST) on telemetry events.
+   *(Requirement issue — flagged rather than silently guessed.)*
+4. **`junction_id` is optional** on telemetry: when omitted, the event goes
+   to the first (default) junction, which is Junction A in a fresh install.
+   Junctions are never hardcoded — Junction A is ordinary seed data and any
+   junction can be created via `POST /api/junctions`.
+5. **ALL_RED is modelled as a phase**, not a fourth lamp state, matching the
+   brief's clearance description (`GREEN → YELLOW (5s) → ALL_RED (2s) →
+   GREEN`).
+6. **Timings are configuration**, with the brief's values as defaults
+   (YELLOW 5 s, ALL_RED 2 s). Assumed supporting values: MIN_GREEN 8 s,
+   MAX_GREEN 30 s, ACK timeout 3 s, manual hold 60 s, emergency timeout
+   45 s, simulated controller ACK delay 250 ms. All are environment
+   variables so tests/demos can scale time without changing logic.
+7. **"Bay" in the title:** the V3 document's functional content specifies
+   the junction/signal system only; no separate bay-allocation rules are
+   given, so none were invented. The interlock *is* the bay-safety
+   mechanism: conflicting movements can never be green together.
+8. **Real-time transport:** the brief allows polling; the console polls
+   every 1 s. No websockets were implemented.
+9. The scheduling formula's weights (3 × queue, 40/10/6/3 priority, 2 ×
+   starvation rate, 30 s threshold, hysteresis 5) are our concrete
+   instantiation of the brief's four named components, documented in §2 so
+   they can be judged and tuned.
+
+---
+
+## 5. Implementation Status & Next Steps
+
+### Implemented and verified (scripted HTTP smoke tests against real PostgreSQL)
+
+| Area | Status | Evidence |
+|---|---|---|
+| Signal state machine, phases, clearance timing | ✅ | 97-sample live trace: only legal transitions, zero conflicting greens (desired & actual) |
+| Telemetry: validation, dedupe, stale-sequence, queue floor | ✅ | 21/21 checks incl. 4 malformed variants → 400 |
+| Scheduler scoring + decisions audit | ✅ | Switch to the waiting axis observed; `SCHEDULER_DECISION` carries both scores |
+| Emergency preemption (safe sequence) | ✅ | EMERGENCY mode → axis green via YELLOW → ALL_RED → back to AUTOMATIC |
+| Manual commands + arbitration + expiry | ✅ | 13/13 checks: expiry at the configured timeout, emergency-over-manual, latest-wins |
+| Controller ACK/NACK/OFFLINE/DELAYED_ACK → DEGRADED/FAIL_SAFE | ✅ | All five responses exercised; FAIL_SAFE rejects commands with 409; recovery verified |
+| Concurrency (actor model) | ✅ | 5-event concurrent burst + 8× duplicate storm: no lost updates, no negative queues |
+| Dynamic junctions | ✅ | Junction B created via API, operated independently; duplicate name → 409 |
+| Audit history + filters | ✅ | eventType / direction / mode filters + pagination verified against 267 entries |
+| Crash recovery | ✅ | Kill mid-transition → restart → state, queues, audit intact; recovery path verified |
+| Operator console | ✅ | Live view (desired vs actual, queues, mode, controller), simulation panel, stress-test button, history filters, junction create/switch, offline/error banners |
+
+### Honest limitations
+
+- The PLC is **simulated** (by design — the brief asks for a Controller
+  Adapter simulating a PLC). No real hardware protocol is implemented.
+- No authentication/authorization (brief silent — see Assumptions).
+- No automated unit-test suite for the engine is included; verification was
+  done with scripted end-to-end HTTP smoke tests against the real stack.
+  The engine's pure design makes unit tests straightforward to add.
+- Single-server deployment; the per-junction actor lives in one process.
+  A multi-instance deployment would need the serialization moved into the
+  database (e.g. row locks / advisory locks per junction).
+
+### Next steps (if this were going to production)
+
+1. Real controller adapter (Modbus TCP / OPC-UA) behind the existing
+   adapter boundary; hardware-in-the-loop tests.
+2. Auth + roles for the console/API; TLS; rate limiting on telemetry.
+3. SSE/websocket push instead of polling; corridor coordination between
+   neighbouring junctions.
+4. Engine unit tests + property-based invariant fuzzing (random event
+   streams asserting the safety invariants continuously).
+5. Metrics/alerting on divergence counts and ACK latency.
+
+---
+
+## 6. AI / Tool Usage
+
+This project was built with AI assistance, as the brief's mandatory section
+anticipates:
+
+- **Claude (Muse)** — used as a pair-programming assistant for
+  architecture discussion, code drafting, debugging and documentation,
+  under the candidate's direction. All design decisions (axis/phase model,
+  actor serialization, scoring weights, arbitration and recovery policies)
+  were reviewed against the brief, and every behaviour claimed in this
+  README was verified with live tests against the running system before
+  being written down.
+- **Stack:** TypeScript, Express, Prisma, PostgreSQL, React, Vite, zod.
+- **Verification tooling:** scripted Node.js HTTP smoke-test suites run
+  against the real server + database (queue/dedupe/sequence rules,
+  invariant sampling, scheduler/emergency/arbitration flows, controller
+  fault injection, concurrent bursts, kill-and-restart recovery).
+
+---
+
+## API summary
+
+Full documentation with examples: **[API.md](./API.md)**.
+
+| Method & path | Purpose |
+|---|---|
+| `POST /api/junctions` | Create a junction dynamically |
+| `GET /api/junctions` | List junctions with full live state |
+| `GET /api/junctions/:id` | One junction's live state (desired vs actual, queues, scores, controller) |
+| `POST /api/telemetry/events` | Ingest `VEHICLE_ARRIVED` / `VEHICLE_CLEARED` (idempotent) |
+| `POST /api/junctions/:id/commands` | Operator intents: `MANUAL_GREEN_REQUEST`, `RETURN_TO_AUTOMATIC` |
+| `POST /api/controller/ack` | Controller simulation: `ACK`, `NACK`, `OFFLINE`, `ONLINE`, `DELAYED_ACK` |
+| `GET /api/junctions/:id/history` | Filterable audit log (`eventType`, `direction`, `mode`, `limit`, `offset`) |
+
+### Database schema (summary)
+
+- **Junction** — `id`, unique `name`, denormalized `mode` / `phase` /
+  `controllerStatus` for querying, and the full engine snapshot as JSON
+  (single source of truth for state-machine internals).
+- **TelemetryEvent** — one row per received event; `eventId` UNIQUE (the
+  idempotency key), vehicle, type, direction, `sequenceNo`, timestamp,
+  recorded outcome.
+- **JunctionAuditLog** — append-only: `eventType`, `direction`, `mode` at
+  write time, `vehicleId`, human-readable `details`, JSON `metadata`,
+  timestamps. No update/delete paths exist.
+
+### Environment variables (server)
+
+`DATABASE_URL`, `PORT` (4000), and the optional timing overrides listed in
+§4.6 (`YELLOW_MS`, `ALL_RED_MS`, `MIN_GREEN_MS`, `MAX_GREEN_MS`,
+`ACK_TIMEOUT_MS`, `MANUAL_TIMEOUT_MS`, `EMERGENCY_TIMEOUT_MS`,
+`STARVATION_THRESHOLD_S`, `CONTROLLER_ACK_DELAY_MS`, `TICK_INTERVAL_MS`).

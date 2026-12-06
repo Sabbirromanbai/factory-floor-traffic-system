@@ -1,163 +1,166 @@
-import { useEffect, useState } from 'react';
-import { api } from '../lib/api';
-import type { Bay, Gate, Movement, Vehicle } from '../lib/api';
-import { ErrorBanner, fmtTime, PageHeader, StatusBadge } from '../components/ui';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  DIRECTIONS,
+  api,
+  type AuditEntry,
+  type HistoryResponse,
+  type JunctionState,
+} from '../lib/api';
+import { ErrorBanner, PageHeader, StatusBadge, fmtTime } from '../components/ui';
 
+const EVENT_TYPES = [
+  'JUNCTION_CREATED',
+  'TELEMETRY_ARRIVED',
+  'TELEMETRY_CLEARED',
+  'TELEMETRY_DUPLICATE_IGNORED',
+  'TELEMETRY_STALE_IGNORED',
+  'PHASE_CHANGED',
+  'TRANSITION_RETARGETED',
+  'SIGNAL_COMMAND_SENT',
+  'CONTROLLER_ACK',
+  'CONTROLLER_NACK',
+  'CONTROLLER_OFFLINE',
+  'CONTROLLER_ONLINE',
+  'CONTROLLER_FAULT_ARMED',
+  'CONTROLLER_RECOVERED',
+  'DIVERGENCE_DETECTED',
+  'FAIL_SAFE_ENTERED',
+  'RECOVERY_ATTEMPTED',
+  'MODE_CHANGED',
+  'SCHEDULER_DECISION',
+  'COMMAND_RECEIVED',
+  'COMMAND_REJECTED',
+  'MANUAL_OVERRIDE_SET',
+  'MANUAL_OVERRIDE_QUEUED',
+  'MANUAL_EXPIRED',
+  'EMERGENCY_PREEMPTION',
+  'EMERGENCY_ENDED',
+  'EMERGENCY_BLOCKED',
+  'SYSTEM_RESTART',
+];
+
+const MODES = ['AUTOMATIC', 'MANUAL', 'EMERGENCY', 'DEGRADED', 'FAIL_SAFE'];
+
+/** F5: filterable, immutable audit & event history (server-side filtering). */
 export default function History() {
-  const [movements, setMovements] = useState<Movement[]>([]);
-  const [vehicles, setVehicles] = useState<Vehicle[]>([]);
-  const [gates, setGates] = useState<Gate[]>([]);
-  const [bays, setBays] = useState<Bay[]>([]);
+  const [junctions, setJunctions] = useState<JunctionState[]>([]);
+  const [junctionId, setJunctionId] = useState<number | null>(null);
+  const [entries, setEntries] = useState<AuditEntry[]>([]);
+  const [total, setTotal] = useState(0);
+  const [eventType, setEventType] = useState('');
+  const [direction, setDirection] = useState('');
+  const [mode, setMode] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const [fVehicle, setFVehicle] = useState('');
-  const [fGate, setFGate] = useState('');
-  const [fBay, setFBay] = useState('');
-  const [fDate, setFDate] = useState('');
-  const [timelineVehicle, setTimelineVehicle] = useState('');
-  const [timeline, setTimeline] = useState<Movement[] | null>(null);
+  useEffect(() => {
+    api
+      .get<JunctionState[]>('/api/junctions')
+      .then((list) => {
+        setJunctions(list);
+        setJunctionId((prev) => prev ?? (list[0]?.id ?? null));
+      })
+      .catch(() => setError('Cannot reach the backend server'));
+  }, []);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    if (junctionId === null) return;
+    const params = new URLSearchParams({ limit: '200' });
+    if (eventType) params.set('eventType', eventType);
+    if (direction) params.set('direction', direction);
+    if (mode) params.set('mode', mode);
     try {
-      const params = new URLSearchParams();
-      if (fVehicle) params.set('vehicleId', fVehicle);
-      if (fGate) params.set('gateId', fGate);
-      if (fBay) params.set('bayId', fBay);
-      if (fDate) params.set('date', fDate);
-      const [m, v, g, b] = await Promise.all([
-        api.get<Movement[]>(`/api/movements?${params.toString()}`),
-        api.get<Vehicle[]>('/api/vehicles'),
-        api.get<Gate[]>('/api/gates'),
-        api.get<Bay[]>('/api/bays'),
-      ]);
-      setMovements(m);
-      setVehicles(v);
-      setGates(g);
-      setBays(b);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load movements');
+      const data = await api.get<HistoryResponse>(`/api/junctions/${junctionId}/history?${params}`);
+      setEntries(data.entries);
+      setTotal(data.total);
+      setError(null);
+    } catch {
+      setError('Cannot reach the backend server');
     }
-  };
+  }, [junctionId, eventType, direction, mode]);
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fVehicle, fGate, fBay, fDate]);
-
-  const loadTimeline = async () => {
-    if (!timelineVehicle) return;
-    try {
-      setTimeline(await api.get<Movement[]>(`/api/movements/vehicle/${timelineVehicle}`));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load timeline');
-    }
-  };
+    void load();
+    const t = setInterval(() => void load(), 2000);
+    return () => clearInterval(t);
+  }, [load]);
 
   return (
     <div>
-      <PageHeader title="Vehicle Movement History" subtitle="Every recorded movement, including rejected attempts" />
+      <PageHeader
+        title="Audit & Event History"
+        subtitle="Immutable backend audit log — every telemetry event, command, signal change and fault, filterable by type, direction and mode"
+      />
       <ErrorBanner message={error} />
 
-      <div className="card form-inline">
-        <div className="form-row">
-          <label>
-            Vehicle
-            <select value={fVehicle} onChange={(e) => setFVehicle(e.target.value)}>
-              <option value="">All vehicles</option>
-              {vehicles.map((v) => <option key={v.id} value={v.id}>{v.plateNumber}</option>)}
-            </select>
-          </label>
-          <label>
-            Gate
-            <select value={fGate} onChange={(e) => setFGate(e.target.value)}>
-              <option value="">All gates</option>
-              {gates.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-            </select>
-          </label>
-          <label>
-            Bay
-            <select value={fBay} onChange={(e) => setFBay(e.target.value)}>
-              <option value="">All bays</option>
-              {bays.map((b) => <option key={b.id} value={b.id}>{b.bayNumber}</option>)}
-            </select>
-          </label>
-          <label>
-            Date
-            <input type="date" value={fDate} onChange={(e) => setFDate(e.target.value)} />
-          </label>
-          <button className="btn" onClick={() => { setFVehicle(''); setFGate(''); setFBay(''); setFDate(''); }}>
-            Clear filters
-          </button>
-        </div>
+      <div className="form-row" style={{ marginBottom: '1rem' }}>
+        <label style={{ marginBottom: 0 }}>
+          Junction
+          <select value={junctionId ?? ''} onChange={(e) => setJunctionId(Number(e.target.value))}>
+            {junctions.map((j) => (
+              <option key={j.id} value={j.id}>{j.name}</option>
+            ))}
+          </select>
+        </label>
+        <label style={{ marginBottom: 0 }}>
+          Event type
+          <select value={eventType} onChange={(e) => setEventType(e.target.value)}>
+            <option value="">All types</option>
+            {EVENT_TYPES.map((t) => (
+              <option key={t} value={t}>{t}</option>
+            ))}
+          </select>
+        </label>
+        <label style={{ marginBottom: 0 }}>
+          Direction
+          <select value={direction} onChange={(e) => setDirection(e.target.value)}>
+            <option value="">All directions</option>
+            {DIRECTIONS.map((d) => (
+              <option key={d} value={d}>{d}</option>
+            ))}
+          </select>
+        </label>
+        <label style={{ marginBottom: 0 }}>
+          Mode
+          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+            <option value="">All modes</option>
+            {MODES.map((m) => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </select>
+        </label>
       </div>
 
+      <p className="muted">{total} matching entries (auto-refreshes every 2s)</p>
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>ID</th>
-              <th>Vehicle</th>
-              <th>Gate</th>
-              <th>Bay</th>
+              <th>Time</th>
+              <th>Event</th>
               <th>Direction</th>
-              <th>Entry time</th>
-              <th>Exit time</th>
-              <th>Status</th>
-              <th>Reject reason</th>
+              <th>Mode</th>
+              <th>Vehicle</th>
+              <th>Details</th>
             </tr>
           </thead>
           <tbody>
-            {movements.map((m) => (
-              <tr key={m.id}>
-                <td>#{m.id}</td>
-                <td><strong>{m.vehicle?.plateNumber ?? m.vehicleId}</strong></td>
-                <td>{m.gate?.name ?? '—'}</td>
-                <td>{m.bay?.bayNumber ?? '—'}</td>
-                <td><StatusBadge value={m.direction} /></td>
-                <td>{fmtTime(m.entryTime)}</td>
-                <td>{fmtTime(m.exitTime)}</td>
-                <td><StatusBadge value={m.movementStatus} /></td>
-                <td className="muted">{m.rejectReason ?? '—'}</td>
+            {entries.map((e) => (
+              <tr key={e.id}>
+                <td>{fmtTime(e.createdAt)}</td>
+                <td><strong>{e.eventType}</strong></td>
+                <td>{e.direction ?? '—'}</td>
+                <td>{e.mode ? <StatusBadge value={e.mode} /> : '—'}</td>
+                <td>{e.vehicleId ?? '—'}</td>
+                <td style={{ whiteSpace: 'normal', minWidth: 260 }}>{e.details ?? '—'}</td>
               </tr>
             ))}
-            {movements.length === 0 && (
-              <tr><td colSpan={9} className="muted">No movements match the filters.</td></tr>
+            {entries.length === 0 && (
+              <tr>
+                <td colSpan={6} className="muted">No entries match the current filters.</td>
+              </tr>
             )}
           </tbody>
         </table>
-      </div>
-
-      <h2 className="section-title">Vehicle timeline</h2>
-      <div className="card form-inline">
-        <div className="form-row">
-          <label>
-            Vehicle
-            <select value={timelineVehicle} onChange={(e) => setTimelineVehicle(e.target.value)}>
-              <option value="">— choose a vehicle —</option>
-              {vehicles.map((v) => <option key={v.id} value={v.id}>{v.plateNumber}</option>)}
-            </select>
-          </label>
-          <button className="btn btn-primary" onClick={loadTimeline} disabled={!timelineVehicle}>
-            Show timeline
-          </button>
-        </div>
-        {timeline && (
-          <ol className="timeline">
-            {timeline.map((m) => (
-              <li key={m.id}>
-                <span className="timeline-dot" />
-                <div>
-                  <strong>Movement #{m.id}</strong> · <StatusBadge value={m.movementStatus} />{' '}
-                  <span className="muted">
-                    gate {m.gate?.name ?? '—'} · bay {m.bay?.bayNumber ?? '—'} · in {fmtTime(m.entryTime)} · out {fmtTime(m.exitTime)}
-                    {m.rejectReason ? ` · rejected: ${m.rejectReason}` : ''}
-                  </span>
-                </div>
-              </li>
-            ))}
-            {timeline.length === 0 && <li className="muted">No movements recorded for this vehicle.</li>}
-          </ol>
-        )}
       </div>
     </div>
   );

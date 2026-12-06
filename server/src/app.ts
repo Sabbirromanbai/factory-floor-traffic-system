@@ -1,14 +1,9 @@
 import express from 'express';
 import cors from 'cors';
-import { basicAuth } from './middleware/auth';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
-import authRoutes from './routes/auth';
-import vehicleRoutes from './routes/vehicles';
-import gateRoutes from './routes/gates';
-import bayRoutes from './routes/bays';
-import movementRoutes from './routes/movements';
-import dashboardRoutes from './routes/dashboard';
-import auditRoutes from './routes/audit';
+import junctionRoutes from './routes/junctions';
+import telemetryRoutes from './routes/telemetry';
+import controllerRoutes from './routes/controller';
 
 const app = express();
 
@@ -17,15 +12,12 @@ app.use(express.json());
 
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
-// Login verifies credentials itself; everything else requires Basic auth.
-app.use('/api/auth', authRoutes);
-app.use('/api', basicAuth);
-app.use('/api/vehicles', vehicleRoutes);
-app.use('/api/gates', gateRoutes);
-app.use('/api/bays', bayRoutes);
-app.use('/api/movements', movementRoutes);
-app.use('/api/dashboard', dashboardRoutes);
-app.use('/api/audit-logs', auditRoutes);
+// V3 brief: the REST transport layer. No authentication scheme is specified
+// in the brief (telemetry comes from machines/sensors), so the API is open
+// on the plant's internal network — see README "Assumptions".
+app.use('/api/junctions', junctionRoutes);
+app.use('/api/telemetry', telemetryRoutes);
+app.use('/api/controller', controllerRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

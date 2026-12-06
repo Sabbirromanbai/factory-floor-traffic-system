@@ -1,21 +1,7 @@
 import type { ReactNode } from 'react';
-import { NavLink, Navigate, Outlet, useNavigate } from 'react-router-dom';
-import { clearSession, loadSession } from '../lib/api';
-
-export function RequireAuth() {
-  if (!loadSession()) return <Navigate to="/login" replace />;
-  return <Outlet />;
-}
+import { NavLink, Outlet } from 'react-router-dom';
 
 export function Layout() {
-  const navigate = useNavigate();
-  const session = loadSession();
-
-  const logout = () => {
-    clearSession();
-    navigate('/login');
-  };
-
   const linkClass = ({ isActive }: { isActive: boolean }) =>
     `nav-link${isActive ? ' active' : ''}`;
 
@@ -23,30 +9,21 @@ export function Layout() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">FF</div>
+          <div className="brand-mark">JX</div>
           <div>
-            <div className="brand-name">FactoryFlow</div>
-            <div className="brand-sub">Traffic & Bay Interlock</div>
+            <div className="brand-name">Junction Control</div>
+            <div className="brand-sub">Factory Traffic Interlock · V3</div>
           </div>
         </div>
         <nav>
-          <NavLink to="/" end className={linkClass}>Dashboard</NavLink>
-          <NavLink to="/vehicles" className={linkClass}>Vehicles</NavLink>
-          <NavLink to="/gates-bays" className={linkClass}>Gates & Bays</NavLink>
-          <NavLink to="/traffic" className={linkClass}>Traffic Control</NavLink>
-          <NavLink to="/history" className={linkClass}>Movement History</NavLink>
-          <NavLink to="/audit" className={linkClass}>Audit Logs</NavLink>
+          <NavLink to="/" end className={linkClass}>Operator Console</NavLink>
+          <NavLink to="/history" className={linkClass}>Audit History</NavLink>
         </nav>
         <div className="sidebar-footer">
-          {session && (
-            <div className="user-chip">
-              <div className="user-name">{session.user.username}</div>
-              <span className={`badge ${session.user.role === 'ADMIN' ? 'badge-purple' : 'badge-blue'}`}>
-                {session.user.role}
-              </span>
-            </div>
-          )}
-          <button className="btn btn-ghost w-full" onClick={logout}>Log out</button>
+          <div className="muted" style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
+            Industrial IoT assessment — signal state machine, telemetry,
+            scheduling and controller simulation.
+          </div>
         </div>
       </aside>
       <main className="main">
@@ -70,22 +47,16 @@ export function PageHeader({ title, subtitle, children }: { title: string; subti
 
 export function StatusBadge({ value }: { value: string }) {
   const map: Record<string, string> = {
-    OPEN: 'badge-green',
-    CLOSED: 'badge-red',
-    AVAILABLE: 'badge-green',
-    OCCUPIED: 'badge-amber',
-    MAINTENANCE: 'badge-red',
-    OUTSIDE: 'badge-gray',
-    INSIDE: 'badge-blue',
-    AT_BAY: 'badge-purple',
-    IN_PROGRESS: 'badge-blue',
-    COMPLETED: 'badge-green',
-    REJECTED: 'badge-red',
-    PENDING: 'badge-amber',
-    ENTRY: 'badge-blue',
-    EXIT: 'badge-gray',
-    IN: 'badge-blue',
-    OUT: 'badge-gray',
+    GREEN: 'badge-green',
+    YELLOW: 'badge-amber',
+    RED: 'badge-red',
+    AUTOMATIC: 'badge-green',
+    MANUAL: 'badge-blue',
+    EMERGENCY: 'badge-red',
+    DEGRADED: 'badge-amber',
+    FAIL_SAFE: 'badge-red',
+    ONLINE: 'badge-green',
+    OFFLINE: 'badge-red',
   };
   return <span className={`badge ${map[value] ?? 'badge-gray'}`}>{value.replace('_', ' ')}</span>;
 }

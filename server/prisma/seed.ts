@@ -1,106 +1,84 @@
-import { PrismaClient } from '@prisma/client';
-import bcrypt from 'bcryptjs';
+import { PrismaClient, Prisma } from '@prisma/client';
+import { JunctionEngine } from '../src/engine/engine';
+import { loadEngineConfig } from '../src/config';
+import type { AuditDraft, JunctionState } from '../src/engine/types';
 
 const prisma = new PrismaClient();
 
+/**
+ * Seed: create the default "Junction A" (the brief's context default —
+ * created through the same engine initial state as any API-created
+ * junction, never hardcoded in the engine) plus a small amount of live
+ * traffic so the operator console shows a working junction immediately.
+ */
 async function main() {
-  // Clean slate (order respects foreign keys)
-  await prisma.auditLog.deleteMany();
-  await prisma.vehicleMovement.deleteMany();
-  await prisma.vehicle.deleteMany();
-  await prisma.gate.deleteMany();
-  await prisma.bay.deleteMany();
-  await prisma.user.deleteMany();
+  await prisma.junctionAuditLog.deleteMany();
+  await prisma.telemetryEvent.deleteMany();
+  await prisma.junction.deleteMany();
 
-  /* Users ----------------------------------------------------------- */
-  const admin = await prisma.user.create({
-    data: { username: 'admin', passwordHash: await bcrypt.hash('admin123', 10), role: 'ADMIN' },
-  });
-  const operator = await prisma.user.create({
-    data: { username: 'operator', passwordHash: await bcrypt.hash('operator123', 10), role: 'OPERATOR' },
-  });
-
-  /* Gates ------------------------------------------------------------ */
-  const gateMain = await prisma.gate.create({ data: { name: 'Main Gate', type: 'ENTRY', status: 'OPEN' } });
-  const gateExit = await prisma.gate.create({ data: { name: 'Main Exit', type: 'EXIT', status: 'OPEN' } });
-  const gateNorth = await prisma.gate.create({ data: { name: 'North Gate', type: 'ENTRY', status: 'CLOSED' } });
-  await prisma.gate.create({ data: { name: 'Service Exit', type: 'EXIT', status: 'OPEN' } });
-
-  /* Bays -------------------------------------------------------------- */
-  const bay1 = await prisma.bay.create({
-    data: { bayNumber: 'BAY-01', location: 'Warehouse A', capacity: 2, currentOccupancy: 0, status: 'AVAILABLE' },
-  });
-  const bay2 = await prisma.bay.create({
-    data: { bayNumber: 'BAY-02', location: 'Warehouse A', capacity: 1, currentOccupancy: 1, status: 'OCCUPIED' },
-  });
-  const bay3 = await prisma.bay.create({
-    data: { bayNumber: 'BAY-03', location: 'Warehouse B', capacity: 3, currentOccupancy: 0, status: 'AVAILABLE' },
-  });
-  await prisma.bay.create({
-    data: { bayNumber: 'BAY-04', location: 'Warehouse B', capacity: 2, currentOccupancy: 0, status: 'MAINTENANCE' },
-  });
-
-  /* Vehicles ------------------------------------------------------------ */
-  const v1 = await prisma.vehicle.create({ data: { plateNumber: 'DHA-1234', type: 'Truck', status: 'AT_BAY' } });
-  const v2 = await prisma.vehicle.create({ data: { plateNumber: 'TRK-2024-07', type: 'Truck', status: 'OUTSIDE' } });
-  const v3 = await prisma.vehicle.create({ data: { plateNumber: 'VAN-009', type: 'Van', status: 'OUTSIDE' } });
-  const v4 = await prisma.vehicle.create({ data: { plateNumber: 'PCK-5521', type: 'Pickup', status: 'OUTSIDE' } });
-  await prisma.vehicle.create({ data: { plateNumber: 'FRK-330', type: 'Forklift Carrier', status: 'OUTSIDE' } });
-
-  /* Movements ------------------------------------------------------------ */
+  const engine = new JunctionEngine(loadEngineConfig());
   const now = Date.now();
-  // A completed visit earlier today (v2 entered and exited)
-  await prisma.vehicleMovement.create({
-    data: {
-      vehicleId: v2.id,
-      gateId: gateMain.id,
-      entryTime: new Date(now - 1000 * 60 * 60 * 3),
-      exitTime: new Date(now - 1000 * 60 * 60 * 1),
-      direction: 'IN',
-      movementStatus: 'COMPLETED',
+  const state: JunctionState = engine.createInitialState('Junction A', now);
+  const audits: AuditDraft[] = [
+    {
+      eventType: 'JUNCTION_CREATED',
+      details: 'Junction "Junction A" created by seed (the plant default; junctions are created dynamically, never hardcoded)',
     },
-  });
-  // An active visit: v1 is inside and occupying BAY-02
-  await prisma.vehicleMovement.create({
-    data: {
-      vehicleId: v1.id,
-      gateId: gateMain.id,
-      bayId: bay2.id,
-      entryTime: new Date(now - 1000 * 60 * 45),
-      direction: 'IN',
-      movementStatus: 'IN_PROGRESS',
-    },
-  });
-  // A rejected attempt: v3 tried the closed North Gate
-  await prisma.vehicleMovement.create({
-    data: {
-      vehicleId: v3.id,
-      gateId: gateNorth.id,
-      entryTime: new Date(now - 1000 * 60 * 20),
-      direction: 'IN',
-      movementStatus: 'REJECTED',
-      rejectReason: 'Gate "North Gate" is CLOSED',
-    },
-  });
-  void v4;
-  void bay1;
-  void bay3;
-
-  /* Audit logs ------------------------------------------------------------ */
-  const auditRows = [
-    { action: 'GATE_ENTRY', details: `Vehicle ${v2.plateNumber} entered through gate "${gateMain.name}"`, vehicleId: v2.id, gateId: gateMain.id, userId: operator.id },
-    { action: 'GATE_EXIT', details: `Vehicle ${v2.plateNumber} exited through gate "${gateExit.name}"`, vehicleId: v2.id, gateId: gateExit.id, userId: operator.id },
-    { action: 'GATE_ENTRY', details: `Vehicle ${v1.plateNumber} entered through gate "${gateMain.name}"`, vehicleId: v1.id, gateId: gateMain.id, userId: admin.id },
-    { action: 'BAY_ASSIGNED', details: `Vehicle ${v1.plateNumber} assigned to bay ${bay2.bayNumber} (occupancy 1/1)`, vehicleId: v1.id, bayId: bay2.id, userId: admin.id },
-    { action: 'GATE_ENTRY_REJECTED', details: 'Gate "North Gate" is CLOSED', vehicleId: v3.id, gateId: gateNorth.id, userId: operator.id },
   ];
-  for (const row of auditRows) {
-    await prisma.auditLog.create({ data: row });
+
+  // A truck waiting on NORTH and a forklift on EAST, applied through the
+  // real engine so queues/sequence tracking are exactly as if the sensors
+  // had reported them.
+  const arrivals = [
+    { kind: 'VEHICLE_ARRIVED' as const, vehicleId: 'TRK-101', vehicleType: 'TRUCK' as const, direction: 'NORTH' as const, sequenceNo: 1 },
+    { kind: 'VEHICLE_ARRIVED' as const, vehicleId: 'FRK-207', vehicleType: 'FORKLIFT' as const, direction: 'EAST' as const, sequenceNo: 1 },
+    { kind: 'VEHICLE_ARRIVED' as const, vehicleId: 'EMP-330', vehicleType: 'EMPLOYEE_VEHICLE' as const, direction: 'NORTH' as const, sequenceNo: 2 },
+  ];
+  for (const a of arrivals) {
+    const { audits: applied } = engine.applyTelemetry(state, a, now);
+    audits.push(...applied);
   }
 
-  console.log('Seed complete.');
-  console.log('  admin    / admin123    (ADMIN)');
-  console.log('  operator / operator123 (OPERATOR)');
+  const junction = await prisma.junction.create({
+    data: {
+      name: state.name,
+      mode: state.mode,
+      phase: state.phase,
+      controllerStatus: 'ONLINE',
+      state: state as unknown as Prisma.InputJsonValue,
+    },
+  });
+
+  await prisma.junctionAuditLog.createMany({
+    data: audits.map((a) => ({
+      junctionId: junction.id,
+      eventType: a.eventType,
+      direction: a.direction ?? null,
+      mode: state.mode,
+      vehicleId: a.vehicleId ?? null,
+      details: a.details,
+      metadata: (a.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
+    })),
+  });
+
+  for (const [i, a] of arrivals.entries()) {
+    await prisma.telemetryEvent.create({
+      data: {
+        eventId: `seed-event-${i + 1}`,
+        junctionId: junction.id,
+        vehicleId: a.vehicleId,
+        vehicleType: a.vehicleType,
+        direction: a.direction,
+        kind: a.kind,
+        sequenceNo: a.sequenceNo,
+        eventTimestamp: new Date(now),
+        outcome: 'APPLIED',
+      },
+    });
+  }
+
+  console.log(`Seed complete: ${junction.name} (id ${junction.id})`);
+  console.log('  Queues: NORTH = TRK-101 (TRUCK), EMP-330 (EMPLOYEE_VEHICLE); EAST = FRK-207 (FORKLIFT)');
 }
 
 main()

@@ -1,102 +1,57 @@
-export type Role = 'ADMIN' | 'OPERATOR';
+export type DirectionName = 'NORTH' | 'SOUTH' | 'EAST' | 'WEST';
+export type SignalState = 'GREEN' | 'YELLOW' | 'RED';
+export type JunctionMode = 'AUTOMATIC' | 'MANUAL' | 'EMERGENCY' | 'DEGRADED' | 'FAIL_SAFE';
+export type VehicleType = 'EMERGENCY' | 'TRUCK' | 'FORKLIFT' | 'EMPLOYEE_VEHICLE';
 
-export interface User {
-  id: number;
-  username: string;
-  role: Role;
+export interface DirectionState {
+  direction: DirectionName;
+  desiredSignal: SignalState;
+  actualSignal: SignalState;
+  queueCount: number;
+  vehicles: { vehicleId: string; vehicleType: VehicleType; waitingSeconds: number }[];
+  waitingSeconds: number;
 }
 
-export interface Vehicle {
+export interface JunctionState {
   id: number;
-  plateNumber: string;
-  type: string;
-  status: 'OUTSIDE' | 'INSIDE' | 'AT_BAY';
-  createdAt: string;
+  name: string;
+  mode: JunctionMode;
+  phase: string;
+  currentGreenAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+  targetAxis: 'NORTH_SOUTH' | 'EAST_WEST' | null;
+  phaseEndsAt: string | null;
+  desiredSignals: Record<DirectionName, SignalState>;
+  actualSignals: Record<DirectionName, SignalState>;
+  inSync: boolean;
+  directions: DirectionState[];
+  scores: { NORTH_SOUTH: number; EAST_WEST: number };
+  controller: {
+    status: 'ONLINE' | 'OFFLINE';
+    pendingCommand: { id: number; sentAt: string; deadline: string } | null;
+    lastAckAt: string | null;
+  };
+  manual: { axis: string; direction: DirectionName; expiresAt: string } | null;
+  emergency: { direction: DirectionName; vehicleId: string; since: string } | null;
+  degradedReason: string | null;
   updatedAt: string;
 }
 
-export interface Gate {
+export interface AuditEntry {
   id: number;
-  name: string;
-  type: 'ENTRY' | 'EXIT';
-  status: 'OPEN' | 'CLOSED';
-}
-
-export interface Bay {
-  id: number;
-  bayNumber: string;
-  location: string;
-  capacity: number;
-  currentOccupancy: number;
-  status: 'AVAILABLE' | 'OCCUPIED' | 'MAINTENANCE';
-  freeSlots?: number;
-  occupancyRate?: number;
-}
-
-export interface Movement {
-  id: number;
-  vehicleId: number;
-  gateId: number | null;
-  bayId: number | null;
-  entryTime: string | null;
-  exitTime: string | null;
-  direction: 'IN' | 'OUT';
-  movementStatus: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'REJECTED';
-  rejectReason: string | null;
-  createdAt: string;
-  vehicle?: Vehicle;
-  gate?: Gate | null;
-  bay?: Bay | null;
-}
-
-export interface DashboardStats {
-  totalVehicles: number;
-  activeVehicles: number;
-  bayOccupancyRate: number;
-  totalEntriesToday: number;
-  totalExitsToday: number;
-  totalBays: number;
-  totalCapacity: number;
-  totalOccupancy: number;
-}
-
-export interface AuditLog {
-  id: number;
-  action: string;
+  eventType: string;
+  direction: DirectionName | null;
+  mode: JunctionMode | null;
+  vehicleId: string | null;
   details: string | null;
-  vehicleId: number | null;
-  gateId: number | null;
-  bayId: number | null;
-  userId: number | null;
   createdAt: string;
-  vehicle?: Vehicle | null;
-  gate?: Gate | null;
-  bay?: Bay | null;
-  user?: { id: number; username: string; role: Role } | null;
 }
 
-const CREDENTIALS_KEY = 'ffi_credentials';
-const USER_KEY = 'ffi_user';
-
-export function saveSession(credentials: string, user: User) {
-  localStorage.setItem(CREDENTIALS_KEY, credentials);
-  localStorage.setItem(USER_KEY, JSON.stringify(user));
-}
-
-export function loadSession(): { credentials: string; user: User } | null {
-  const credentials = localStorage.getItem(CREDENTIALS_KEY);
-  const raw = localStorage.getItem(USER_KEY);
-  if (!credentials || !raw) return null;
-  try {
-    return { credentials, user: JSON.parse(raw) as User };
-  } catch {
-    return null;
-  }
-}
-
-export function clearSession() {
-  localStorage.removeItem(CREDENTIALS_KEY);
-  localStorage.removeItem(USER_KEY);
+export interface HistoryResponse {
+  junctionId: number;
+  total: number;
+  limit: number;
+  offset: number;
+  entries: AuditEntry[];
 }
 
 export class ApiError extends Error {
@@ -110,43 +65,33 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const session = loadSession();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string> | undefined),
   };
-  if (session) headers.Authorization = `Basic ${session.credentials}`;
-
-  const res = await fetch(path, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch {
+    throw new ApiError(0, 'NETWORK_ERROR', 'Cannot reach the backend server');
+  }
   if (res.status === 204) return undefined as T;
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const err = body?.error;
-    throw new ApiError(res.status, err?.code ?? 'ERROR', err?.message ?? `Request failed (${res.status})`);
+    throw new ApiError(
+      res.status,
+      err?.code ?? 'ERROR',
+      err?.message ?? `Request failed (${res.status})`,
+    );
   }
   return body as T;
-}
-
-export async function login(username: string, password: string): Promise<User> {
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new ApiError(res.status, body?.error?.code ?? 'ERROR', body?.error?.message ?? 'Login failed');
-  }
-  const credentials = btoa(`${username}:${password}`);
-  saveSession(credentials, body.user as User);
-  return body.user as User;
 }
 
 export const api = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, data?: unknown) =>
     request<T>(path, { method: 'POST', body: data ? JSON.stringify(data) : undefined }),
-  put: <T>(path: string, data: unknown) =>
-    request<T>(path, { method: 'PUT', body: JSON.stringify(data) }),
-  del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
 };
+
+export const DIRECTIONS: DirectionName[] = ['NORTH', 'SOUTH', 'EAST', 'WEST'];

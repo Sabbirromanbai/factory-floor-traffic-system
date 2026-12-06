@@ -161,3 +161,107 @@ tr:last-child td { border-bottom: none; }
 .timeline { list-style: none; padding: 0; margin: 0.6rem 0 0; }
 .timeline li { display: flex; gap: 0.7rem; padding: 0.45rem 0; align-items: baseline; }
 .timeline-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--primary); flex-shrink: 0; position: relative; top: 1px; }
+
+/* ---- V3 operator console ---- */
+.console-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 1.2rem;
+  align-items: start;
+}
+@media (max-width: 1000px) {
+  .console-grid { grid-template-columns: 1fr; }
+}
+.intersection {
+  display: grid;
+  grid-template-columns: 1fr 1.1fr 1fr;
+  grid-template-areas:
+    ". north ."
+    "west center east"
+    ". south .";
+  gap: 0.6rem;
+  margin-bottom: 0.8rem;
+}
+.arm-north { grid-area: north; }
+.arm-south { grid-area: south; }
+.arm-west { grid-area: west; }
+.arm-east { grid-area: east; }
+.junction-center {
+  grid-area: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #0f172a;
+  border-radius: 12px;
+  padding: 0.8rem;
+  text-align: center;
+}
+.junction-arm {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 0.7rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+}
+.arm-head {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 0.9rem;
+}
+.arm-signals {
+  display: flex;
+  gap: 0.3rem;
+  align-items: center;
+  font-size: 0.78rem;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.signal-head {
+  background: #111827;
+  border-radius: 10px;
+  padding: 0.45rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.lamp {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #374151;
+  border: 2px solid transparent;
+}
+.lamp-red-on { background: #ef4444; box-shadow: 0 0 10px #ef4444; }
+.lamp-yellow-on { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
+.lamp-green-on { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+.lamp-desired {
+  border-color: #facc15;
+  animation: lamp-pulse 0.8s ease-in-out infinite alternate;
+}
+@keyframes lamp-pulse {
+  from { box-shadow: 0 0 2px #facc15; }
+  to { box-shadow: 0 0 12px #facc15; }
+}
+.vehicle-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  justify-content: center;
+  min-height: 1.6rem;
+}
+.chip {
+  background: #e0e7ff;
+  color: #3730a3;
+  border: 1px solid #c7d2fe;
+  border-radius: 999px;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.chip:hover { background: #c7d2fe; }
+.chip-emergency { background: #fee2e2; color: #991b1b; border-color: #fecaca; }

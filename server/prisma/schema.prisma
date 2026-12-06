@@ -1,5 +1,15 @@
-// Factory Floor Traffic & Bay Interlock System — database schema
-// Provider: PostgreSQL (see README for a SQLite fallback used only for local smoke tests)
+// Factory Floor Traffic & Bay Interlock System — V3 (Industrial IoT)
+// Database schema for the traffic-signal JUNCTION control system.
+//
+// Design notes:
+// - The domain engine (src/engine) is framework-agnostic. Its complete
+//   per-junction state (signals, queues, mode, timers, holds) is persisted
+//   as a JSON snapshot on the Junction row so a restart can resume safely
+//   (see README "Crash Recovery Protocol").
+// - TelemetryEvent.eventId is unique: that unique constraint is the
+//   database-level guarantee behind idempotent telemetry ingestion.
+// - JunctionAuditLog is append-only (no update/delete code paths exist):
+//   the immutable audit trail required by the brief.
 
 generator client {
   provider = "prisma-client-js"
@@ -10,131 +20,97 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-enum Role {
-  ADMIN
-  OPERATOR
+enum JunctionMode {
+  AUTOMATIC
+  MANUAL
+  EMERGENCY
+  DEGRADED
+  FAIL_SAFE
 }
 
-enum VehicleStatus {
-  OUTSIDE // not currently inside the factory
-  INSIDE // entered through a gate, not assigned to a bay
-  AT_BAY // currently occupying a loading bay
+enum ControllerStatus {
+  ONLINE
+  OFFLINE
 }
 
-enum GateType {
-  ENTRY
-  EXIT
+enum VehicleType {
+  EMERGENCY
+  TRUCK
+  FORKLIFT
+  EMPLOYEE_VEHICLE
 }
 
-enum GateStatus {
-  OPEN
-  CLOSED
+enum DirectionName {
+  NORTH
+  SOUTH
+  EAST
+  WEST
 }
 
-enum BayStatus {
-  AVAILABLE
-  OCCUPIED
-  MAINTENANCE
+enum TelemetryKind {
+  VEHICLE_ARRIVED
+  VEHICLE_CLEARED
 }
 
-enum Direction {
-  IN
-  OUT
-}
-
-enum MovementStatus {
-  PENDING
-  IN_PROGRESS
-  COMPLETED
-  REJECTED
-}
-
-model User {
-  id           Int        @id @default(autoincrement())
-  username     String     @unique
-  passwordHash String
-  role         Role       @default(OPERATOR)
-  createdAt    DateTime   @default(now())
-  auditLogs    AuditLog[]
-}
-
-model Vehicle {
-  id          Int              @id @default(autoincrement())
-  plateNumber String           @unique
-  type        String // e.g. Truck, Van, Pickup, Forklift carrier
-  status      VehicleStatus    @default(OUTSIDE)
-  createdAt   DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
-  movements   VehicleMovement[]
-  auditLogs   AuditLog[]
-}
-
-model Gate {
-  id        Int              @id @default(autoincrement())
-  name      String
-  type      GateType
-  status    GateStatus       @default(OPEN)
-  createdAt DateTime         @default(now())
-  updatedAt DateTime         @updatedAt
-  movements VehicleMovement[]
-  auditLogs AuditLog[]
-}
-
-model Bay {
+/// A signalised junction. Created dynamically via POST /api/junctions —
+/// "Junction A" is only the seeded default, never hardcoded in the engine.
+model Junction {
   id               Int              @id @default(autoincrement())
-  bayNumber        String           @unique
-  location         String
-  capacity         Int
-  currentOccupancy Int              @default(0)
-  status           BayStatus        @default(AVAILABLE)
+  name             String           @unique
+  mode             JunctionMode     @default(AUTOMATIC)
+  phase            String // engine phase: NS_GREEN | NS_YELLOW | ALL_RED | EW_GREEN | EW_YELLOW
+  controllerStatus ControllerStatus @default(ONLINE)
+  /// Full engine snapshot (signals, queues, timers, holds, sequence tracking).
+  state            Json
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
-  movements        VehicleMovement[]
-  auditLogs        AuditLog[]
+
+  telemetryEvents TelemetryEvent[]
+  auditLogs       JunctionAuditLog[]
+
+  @@index([name])
 }
 
-/// One record per factory visit ("session"): created on gate entry,
-/// completed on gate exit. Bay assignment is tracked on the same record
-/// (bayId set while the vehicle occupies a bay) so a vehicle can never be
-/// in more than one active movement at a time (Rule 7).
-/// Rejected attempts are also stored, with movementStatus = REJECTED.
-model VehicleMovement {
-  id             Int            @id @default(autoincrement())
-  vehicleId      Int
-  gateId         Int?
-  bayId          Int?
-  entryTime      DateTime?
-  exitTime       DateTime?
-  direction      Direction
-  movementStatus MovementStatus @default(PENDING)
-  rejectReason   String?
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
+/// One ingested telemetry event. `eventId` is the sensor-supplied idempotency
+/// key; a second POST with the same eventId is a duplicate and is never
+/// applied twice.
+model TelemetryEvent {
+  id             Int           @id @default(autoincrement())
+  eventId        String        @unique
+  junctionId     Int
+  vehicleId      String
+  vehicleType    VehicleType
+  direction      DirectionName
+  kind           TelemetryKind
+  sequenceNo     Int
+  eventTimestamp DateTime
+  /// APPLIED | DUPLICATE | STALE_SEQUENCE | ALREADY_QUEUED | NOT_QUEUED
+  outcome        String
+  receivedAt     DateTime      @default(now())
 
-  vehicle Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
-  gate    Gate?   @relation(fields: [gateId], references: [id], onDelete: SetNull)
-  bay     Bay?    @relation(fields: [bayId], references: [id], onDelete: SetNull)
+  junction Junction @relation(fields: [junctionId], references: [id], onDelete: Cascade)
 
-  @@index([vehicleId, movementStatus])
-  @@index([entryTime])
+  @@index([junctionId, receivedAt])
+  @@index([junctionId, direction])
 }
 
-/// Immutable audit trail of every traffic event (Rule 9),
-/// including rejected attempts.
-model AuditLog {
-  id        Int      @id @default(autoincrement())
-  action    String // GATE_ENTRY, GATE_EXIT, BAY_ASSIGNED, BAY_RELEASED, *_REJECTED, ...
-  details   String?
-  vehicleId Int?
-  gateId    Int?
-  bayId     Int?
-  userId    Int?
-  createdAt DateTime @default(now())
+/// Immutable audit trail (GET /api/junctions/:id/history).
+/// Filterable by eventType, direction and mode. Rows are only ever inserted.
+model JunctionAuditLog {
+  id         Int            @id @default(autoincrement())
+  junctionId Int
+  eventType  String // TELEMETRY_ARRIVED, SIGNAL_COMMAND_SENT, CONTROLLER_ACK, MODE_CHANGED, ...
+  direction  DirectionName?
+  mode       JunctionMode? // junction mode immediately after the event was applied
+  vehicleId  String?
+  details    String?
+  metadata   Json?
+  createdAt  DateTime       @default(now())
 
-  vehicle Vehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
-  gate    Gate?    @relation(fields: [gateId], references: [id], onDelete: SetNull)
-  bay     Bay?     @relation(fields: [bayId], references: [id], onDelete: SetNull)
-  user    User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  junction Junction @relation(fields: [junctionId], references: [id], onDelete: Cascade)
 
-  @@index([createdAt])
+  @@index([junctionId, createdAt])
+  @@index([junctionId, eventType])
+  @@index([junctionId, direction])
+  @@index([junctionId, mode])
 }
