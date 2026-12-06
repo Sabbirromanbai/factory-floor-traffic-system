@@ -458,13 +458,17 @@ with its queue intact and a `SYSTEM_RESTART` audit entry.
 This project was built with AI assistance, as the brief's mandatory section
 anticipates:
 
-- **Claude (Muse)** — used as a pair-programming assistant for
-  architecture discussion, code drafting, debugging and documentation,
-  under the candidate's direction. All design decisions (axis/phase model,
-  actor serialization, scoring weights, arbitration and recovery policies)
-  were reviewed against the brief, and every behaviour claimed in this
-  README was verified with live tests against the running system before
-  being written down.
+- **AI tools used: OpenCode and ChatGPT.**
+  - **OpenCode** — AI coding assistant used during development for code
+    drafting, debugging and refactoring assistance, under the candidate's
+    direction.
+  - **ChatGPT** — used for architecture discussion, problem-solving and
+    documentation drafting assistance.
+
+  All design decisions (axis/phase model, actor serialization, scoring
+  weights, arbitration and recovery policies) were reviewed against the
+  brief, and every behaviour claimed in this README was verified with live
+  tests against the running system before being written down.
 - **Stack:** TypeScript, Express, Prisma, PostgreSQL, React, Vite, zod.
 - **Verification tooling:** scripted Node.js HTTP smoke-test suites run
   against the real server + database (queue/dedupe/sequence rules,
