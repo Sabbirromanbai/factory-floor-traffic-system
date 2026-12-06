@@ -86,6 +86,14 @@ strictly one at a time. Consequences:
 - Engine mutations, their audit entries and the telemetry record are written
   in **one database transaction**, so the persisted snapshot can never be
   ahead of (or behind) the audit log.
+- **Persistence failure strategy (clone-and-commit):** because the engine
+  mutates state in place, the runtime snapshots the last committed state
+  before each mutation (`structuredClone` — the state is plain JSON-shaped
+  data) and **rolls the in-memory state back to that snapshot if the
+  database transaction fails**. The runtime therefore never operates on an
+  uncommitted state, a failed telemetry event can be retried without
+  duplicating its effect, and memory can never silently diverge from
+  PostgreSQL. (Verified by failure-injection tests — see §5.)
 
 Timers: a single `setInterval` (200 ms) drives `engine.tick()` for all
 junctions — phase timing, scheduler decisions, manual/emergency expiry and
@@ -217,6 +225,12 @@ append-only — nothing ever updates or deletes it.
 
 On startup, each junction is recovered by `engine.recoverAfterRestart()`:
 
+0. **The persisted snapshot is validated first** (structure, valid
+   phase/mode/signal values, per-direction queues, and no conflicting
+   greens). A snapshot that fails validation is **never resumed**: the
+   junction is forced to a FAIL_SAFE (ALL_RED) fallback with a fresh
+   controller command for re-confirmation, and the decision is audited
+   (`RECOVERY_STATE_INVALID`). Recovery is deterministic and idempotent.
 1. A `SYSTEM_RESTART` audit entry records the recovered mode and phase.
 2. **An un-ACKed command from before the crash is discarded**
    (`RECOVERY_COMMAND_DISCARDED`) — it may or may not have reached the PLC,
@@ -282,7 +296,62 @@ recovery path restored AUTOMATIC with desired = actual.
 
 ## 5. Implementation Status & Next Steps
 
-### Implemented and verified (scripted HTTP smoke tests against real PostgreSQL)
+### Safety audit fixes (2026-12-06)
+
+A full safety audit (Phases 0–10) was performed after the initial build.
+Three verified defects were found by writing failing tests first, then
+fixed minimally:
+
+1. **ACK-after-OFFLINE race (critical).** The simulated controller's ACK
+   timer did not re-check controller status when it fired: a command
+   issued while ONLINE could be "confirmed" after the controller went
+   OFFLINE, falsely marking unexecuted signals as the physical (actual)
+   state. **Fix:** the response callback now verifies the controller is
+   still ONLINE and the exact command is still pending before applying;
+   the pending command is reconciled by re-scheduling its confirmation
+   when the controller returns ONLINE.
+2. **DB-failure divergence (critical).** The runtime mutated in-memory
+   state before persisting; a failed transaction left memory ahead of
+   PostgreSQL, and a later successful write would silently commit the
+   failed operation's effects. **Fix:** clone-and-commit rollback around
+   every mutation (see §1).
+3. **Unvalidated recovery.** A corrupt or incomplete persisted snapshot
+   would be resumed unchecked. **Fix:** structural + safety validation
+   on startup with a FAIL_SAFE fallback (see §3).
+
+### Automated test suite (added by the safety audit)
+
+The engine's pure design is now covered by a real automated suite
+(Vitest; the project previously had no test framework — Vitest was
+chosen as a lightweight TypeScript-native runner with deterministic
+fake timers and module mocking for Prisma failure injection):
+
+```bash
+cd server && npm test        # vitest run
+```
+
+| Suite | Covers | Tests |
+|---|---|---|
+| `tests/engine` | State machine, clearance boundaries (before/at/after deadlines, stalled-loop), desired-vs-actual, telemetry integrity, scheduler formula/fairness/starvation, emergency & manual arbitration, engine-level recovery | 32 |
+| `tests/runtime/ackRace` | ACK/NACK, OFFLINE-before-ACK, delayed ACK after timeout, superseded/unknown commands, ONLINE recovery, sequential commands, shutdown with pending timers | 9 |
+| `tests/runtime/persistence` | DB failure injection at every persistence point (telemetry, command, ACK, OFFLINE, tick, recovery, audit write, telemetry insert) with rollback + safe-retry assertions | 8 |
+| `tests/runtime/concurrency` | Concurrent bursts, 8× duplicate storm, mixed operations, chain resilience after an exception, two junctions in parallel | 5 |
+| `tests/recovery` | Restart recovery at 8 crash points (GREEN, YELLOW + pending command, emergency, manual, FAIL_SAFE, corrupt state, unsafe state, idempotency) | 8 |
+| `tests/api` | HTTP contract: validation 400s, duplicate telemetry, raw-write rejection, missing junction 404, controller simulation, history filters | 13 |
+| **Total** | | **75 passing** |
+
+Runtime/API/recovery suites run against a faithful in-memory Prisma
+fake (lazy ops, staged atomic transactions, failure injection at exact
+op indexes, clone-on-read/write). Reusable invariant assertions
+(no conflicting greens, valid signal combinations, queue consistency)
+run after transitions throughout the suites. The audit additionally
+re-verified the real stack end-to-end: PostgreSQL 16 was installed,
+`prisma migrate deploy` applied cleanly to a fresh database, the server
+booted against it, telemetry apply/duplicate and OFFLINE/ONLINE behaved
+as specified, and a real kill-and-restart cycle recovered the junction
+with its queue intact and a `SYSTEM_RESTART` audit entry.
+
+### Implemented and verified (scripted HTTP smoke tests against real PostgreSQL, plus the automated suite above)
 
 | Area | Status | Evidence |
 |---|---|---|
@@ -301,14 +370,27 @@ recovery path restored AUTOMATIC with desired = actual.
 ### Honest limitations
 
 - The PLC is **simulated** (by design — the brief asks for a Controller
-  Adapter simulating a PLC). No real hardware protocol is implemented.
+  Adapter simulating a PLC). No real hardware protocol is implemented,
+  and **physical PLC recovery has not been verified** — only the
+  simulated controller's behaviour. After a restart, the physical signal
+  state is treated as unknown until the re-issued command is ACKed; a
+  real controller protocol that cannot report its physical state would
+  keep that limitation.
 - No authentication/authorization (brief silent — see Assumptions).
-- No automated unit-test suite for the engine is included; verification was
-  done with scripted end-to-end HTTP smoke tests against the real stack.
-  The engine's pure design makes unit tests straightforward to add.
-- Single-server deployment; the per-junction actor lives in one process.
-  A multi-instance deployment would need the serialization moved into the
-  database (e.g. row locks / advisory locks per junction).
+- **Timing source:** the runtime passes wall-clock epoch milliseconds
+  (`Date.now()`) into the engine. Clearance durations are enforced as
+  minimums from the moment a phase is entered and a tick advances at
+  most one phase step, so a stalled event loop can delay a transition
+  but can never skip a clearance (verified by test). A monotonic clock
+  source is a production hardening item.
+- Single-server deployment; the per-junction actor (promise chain) lives
+  in **one process** — it provides no cross-process or distributed
+  locking. A multi-instance deployment would need the serialization
+  moved into the database (e.g. row locks / advisory locks per junction).
+- When two EMERGENCY vehicles are active at once, the **latest**
+  emergency holds the preemption (the earlier vehicle stays queued with
+  its priority weight); this arbitration choice is deliberate and
+  covered by a test.
 
 ### Next steps (if this were going to production)
 
@@ -317,8 +399,8 @@ recovery path restored AUTOMATIC with desired = actual.
 2. Auth + roles for the console/API; TLS; rate limiting on telemetry.
 3. SSE/websocket push instead of polling; corridor coordination between
    neighbouring junctions.
-4. Engine unit tests + property-based invariant fuzzing (random event
-   streams asserting the safety invariants continuously).
+4. Property-based invariant fuzzing on top of the existing unit suite
+   (random event streams asserting the safety invariants continuously).
 5. Metrics/alerting on divergence counts and ACK latency.
 
 ---

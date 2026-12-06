@@ -197,6 +197,16 @@ Optional fields: `junction_id` (defaults to the first junction),
 
 Response `200`: the junction's state view after the response was applied.
 
+**ACK/OFFLINE race semantics (safety-audit fix, 2026-12-06):** every
+simulated response is bound to the exact command id it was scheduled for.
+A response is applied only if that command is still pending **and** the
+controller is still ONLINE at the moment the response fires. An ACK that
+was scheduled before an `OFFLINE` therefore does **not** confirm the
+command — the command stays pending and is re-scheduled for confirmation
+when the controller returns `ONLINE`. A response for a superseded or
+unknown command is ignored. A command timeout is never treated as
+success: it is a divergence (DEGRADED, then FAIL_SAFE).
+
 ---
 
 ## 5. Audit history

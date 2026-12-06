@@ -20,17 +20,58 @@
 import { Junction, Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { notFound } from '../lib/errors';
-import { JunctionEngine } from '../engine/engine';
+import { ALL_RED_SIGNALS, JunctionEngine } from '../engine/engine';
 import {
   AuditDraft,
   CommandInput,
   CommandResult,
   ControllerResponse,
+  DIRECTIONS,
   JunctionState,
+  SignalState,
   TelemetryInput,
   TelemetryOutcome,
 } from '../engine/types';
 import { controllerAckDelayMs, loadEngineConfig, tickIntervalMs } from '../config';
+
+const VALID_MODES = ['AUTOMATIC', 'MANUAL', 'EMERGENCY', 'DEGRADED', 'FAIL_SAFE'];
+const VALID_PHASES = ['NS_GREEN', 'NS_YELLOW', 'ALL_RED', 'EW_GREEN', 'EW_YELLOW'];
+const VALID_SIGNALS: SignalState[] = ['GREEN', 'YELLOW', 'RED'];
+
+function signalsAreSafe(signals: unknown): signals is Record<string, SignalState> {
+  if (!signals || typeof signals !== 'object') return false;
+  const s = signals as Record<string, unknown>;
+  for (const d of DIRECTIONS) {
+    if (!VALID_SIGNALS.includes(s[d] as SignalState)) return false;
+  }
+  const nsGreen = s.NORTH === 'GREEN' || s.SOUTH === 'GREEN';
+  const ewGreen = s.EAST === 'GREEN' || s.WEST === 'GREEN';
+  return !(nsGreen && ewGreen); // conflicting greens = corrupt state
+}
+
+/**
+ * Structural validation of a persisted engine snapshot before it is
+ * trusted after a restart. A snapshot that is incomplete, malformed or
+ * internally unsafe (e.g. conflicting greens) must never be resumed:
+ * init() replaces it with a FAIL_SAFE fallback instead (see below).
+ */
+export function isSafeRecoveredState(state: unknown): state is JunctionState {
+  if (!state || typeof state !== 'object') return false;
+  const s = state as Record<string, any>;
+  if (typeof s.name !== 'string') return false;
+  if (!VALID_MODES.includes(s.mode) || !VALID_PHASES.includes(s.phase)) return false;
+  if (!signalsAreSafe(s.desired) || !signalsAreSafe(s.actual)) return false;
+  if (!s.queues || typeof s.queues !== 'object') return false;
+  for (const d of DIRECTIONS) {
+    if (!Array.isArray(s.queues[d])) return false;
+    if (!s.lastSequence || typeof s.lastSequence[d] !== 'number') return false;
+    if (!(d in (s.firstWaitingAt ?? {}))) return false;
+  }
+  if (typeof s.commandSeq !== 'number' || typeof s.divergenceCount !== 'number') return false;
+  if (typeof s.controllerOnline !== 'boolean') return false;
+  if (typeof s.updatedAt !== 'number') return false;
+  return true;
+}
 
 interface RuntimeEntry {
   state: JunctionState;
@@ -50,7 +91,7 @@ export interface TelemetryRecordInput extends TelemetryInput {
   eventTimestamp: Date;
 }
 
-class JunctionRuntime {
+export class JunctionRuntime {
   private readonly engine: JunctionEngine;
   private readonly entries = new Map<number, RuntimeEntry>();
   private tickTimer: NodeJS.Timeout | null = null;
@@ -63,17 +104,81 @@ class JunctionRuntime {
   // Lifecycle                                                         //
   // ---------------------------------------------------------------- //
 
+  /**
+   * Safe fallback for a junction whose persisted snapshot failed
+   * validation: FAIL_SAFE with desired ALL_RED, an empty traffic state,
+   * and a fresh ALL_RED command so the controller must re-confirm the
+   * physical signals before anything else can happen. The physical
+   * state after a corrupt recovery is unknown, so actual is only
+   * trusted once that command is ACKed.
+   */
+  private buildFailSafeFallback(name: string, controllerOnline: boolean, now: number): JunctionState {
+    const config = loadEngineConfig();
+    const fallback = this.engine.createInitialState(name, now);
+    fallback.mode = 'FAIL_SAFE';
+    fallback.phase = 'ALL_RED';
+    fallback.phaseEndsAt = now + config.allRedMs;
+    fallback.greenSince = null;
+    fallback.targetAxis = 'NORTH_SOUTH';
+    fallback.desired = { ...ALL_RED_SIGNALS };
+    fallback.actual = { ...ALL_RED_SIGNALS };
+    fallback.desiredOverrideAllRed = true;
+    fallback.controllerOnline = controllerOnline;
+    fallback.degradedReason =
+      'Persisted state failed validation during restart recovery; junction forced to FAIL_SAFE (ALL_RED)';
+    fallback.pendingCommand = {
+      id: ++fallback.commandSeq,
+      sentAt: now,
+      deadline: now + config.ackTimeoutMs,
+      signals: { ...ALL_RED_SIGNALS },
+    };
+    return fallback;
+  }
+
   /** Load every junction from the database and run restart recovery. */
   async init(): Promise<void> {
     const junctions = await prisma.junction.findMany({ orderBy: { id: 'asc' } });
     for (const junction of junctions) {
-      const state = junction.state as unknown as JunctionState;
+      const rawState = junction.state as unknown as JunctionState;
+      if (!isSafeRecoveredState(rawState)) {
+        // Never resume a corrupt/unsafe snapshot: fall back to FAIL_SAFE
+        // and audit the decision. Recovery stays deterministic and the
+        // junction cannot silently come up in an unsafe green state.
+        const entry = this.newEntry(
+          this.buildFailSafeFallback(
+            junction.name,
+            junction.controllerStatus === 'ONLINE',
+            Date.now(),
+          ),
+        );
+        this.entries.set(junction.id, entry);
+        await this.enqueue(junction.id, async () => {
+          await this.commitMutation(entry, async () => {
+            await this.persist(junction.id, entry.state, [
+              {
+                eventType: 'SYSTEM_RESTART',
+                details: `Server restarted; persisted state for junction "${junction.name}" failed validation`,
+              },
+              {
+                eventType: 'RECOVERY_STATE_INVALID',
+                details:
+                  'Persisted engine snapshot was incomplete or unsafe; junction forced to FAIL_SAFE (ALL_RED) with a fresh controller command for re-confirmation',
+              },
+            ]);
+            this.scheduleControllerAck(junction.id);
+          });
+        });
+        continue;
+      }
+      const state = rawState;
       const entry = this.newEntry(state);
       this.entries.set(junction.id, entry);
       await this.enqueue(junction.id, async () => {
-        const audits = this.engine.recoverAfterRestart(entry.state, Date.now());
-        await this.persist(junction.id, entry.state, audits);
-        this.scheduleControllerAck(junction.id);
+        await this.commitMutation(entry, async () => {
+          const audits = this.engine.recoverAfterRestart(entry.state, Date.now());
+          await this.persist(junction.id, entry.state, audits);
+          this.scheduleControllerAck(junction.id);
+        });
       });
     }
   }
@@ -85,11 +190,13 @@ class JunctionRuntime {
         void this.enqueue(id, async () => {
           const entry = this.entries.get(id);
           if (!entry) return;
-          const audits = this.engine.tick(entry.state, Date.now());
-          if (audits.length > 0) {
-            await this.persist(id, entry.state, audits);
-          }
-          this.scheduleControllerAck(id);
+          await this.commitMutation(entry, async () => {
+            const audits = this.engine.tick(entry.state, Date.now());
+            if (audits.length > 0) {
+              await this.persist(id, entry.state, audits);
+            }
+            this.scheduleControllerAck(id);
+          });
         }).catch((err) => {
           // eslint-disable-next-line no-console
           console.error(`Tick failed for junction ${id}:`, err);
@@ -128,6 +235,31 @@ class JunctionRuntime {
       () => undefined,
     );
     return run;
+  }
+
+  /**
+   * Clone-and-commit: run an engine mutation and its persistence as one
+   * logical unit. The engine mutates state in place, so before the task
+   * runs we take a deep snapshot of the last committed state
+   * (structuredClone — the engine state is plain JSON-shaped data with
+   * epoch-ms numbers, no Date/class instances, so cloning is exact).
+   * If persistence fails, the snapshot is restored: the runtime must
+   * never keep operating on a state the database did not commit, or
+   * memory and PostgreSQL would silently diverge and a later successful
+   * write would smuggle the failed operation's effects into the
+   * committed history (and break telemetry idempotency on retry).
+   */
+  private async commitMutation<T>(
+    entry: RuntimeEntry,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const committed = structuredClone(entry.state);
+    try {
+      return await task();
+    } catch (err) {
+      entry.state = committed;
+      throw err;
+    }
   }
 
   // ---------------------------------------------------------------- //
@@ -214,13 +346,23 @@ class JunctionRuntime {
         current.ackScheduledFor = null;
         // Only respond if this exact command is still the pending one.
         if (current.state.pendingCommand?.id !== commandId) return;
-        const audits = this.engine.applyControllerResponse(
-          current.state,
-          armed === 'NACK' ? 'NACK' : 'ACK',
-          Date.now(),
-        );
-        await this.persist(junctionId, current.state, audits);
-        this.scheduleControllerAck(junctionId);
+        // Safety: a controller that has gone OFFLINE since this response
+        // was scheduled cannot have executed the command, so the response
+        // must NOT be applied — an ACK delivered after OFFLINE would
+        // falsely mark unexecuted signals as the physical (actual) state.
+        // The command stays pending; when the controller returns ONLINE,
+        // simulateController() re-schedules a fresh response for it via
+        // scheduleControllerAck (ackScheduledFor was reset above).
+        if (!current.state.controllerOnline) return;
+        await this.commitMutation(current, async () => {
+          const audits = this.engine.applyControllerResponse(
+            current.state,
+            armed === 'NACK' ? 'NACK' : 'ACK',
+            Date.now(),
+          );
+          await this.persist(junctionId, current.state, audits);
+          this.scheduleControllerAck(junctionId);
+        });
       }).catch((err) => {
         // eslint-disable-next-line no-console
         console.error(`Controller simulation failed for junction ${junctionId}:`, err);
@@ -284,27 +426,29 @@ class JunctionRuntime {
   ): Promise<{ outcome: TelemetryOutcome | 'DUPLICATE'; state: JunctionState }> {
     return this.enqueue(junctionId, async () => {
       const entry = this.entries.get(junctionId)!;
-      // Idempotency: the unique eventId is checked before the engine runs;
-      // a duplicate delivery is acknowledged but never applied twice.
-      const existing = await prisma.telemetryEvent.findUnique({
-        where: { eventId: input.eventId },
+      return this.commitMutation(entry, async () => {
+        // Idempotency: the unique eventId is checked before the engine runs;
+        // a duplicate delivery is acknowledged but never applied twice.
+        const existing = await prisma.telemetryEvent.findUnique({
+          where: { eventId: input.eventId },
+        });
+        if (existing) {
+          await this.persist(junctionId, entry.state, [
+            {
+              eventType: 'TELEMETRY_DUPLICATE_IGNORED',
+              direction: input.direction,
+              vehicleId: input.vehicleId,
+              details: `Duplicate telemetry event ${input.eventId} ignored (idempotent ingestion); original outcome was ${existing.outcome}`,
+              metadata: { eventId: input.eventId, originalOutcome: existing.outcome },
+            },
+          ]);
+          return { outcome: 'DUPLICATE' as const, state: entry.state };
+        }
+        const { outcome, audits } = this.engine.applyTelemetry(entry.state, input, Date.now());
+        await this.persist(junctionId, entry.state, audits, { input, outcome });
+        this.scheduleControllerAck(junctionId);
+        return { outcome, state: entry.state };
       });
-      if (existing) {
-        await this.persist(junctionId, entry.state, [
-          {
-            eventType: 'TELEMETRY_DUPLICATE_IGNORED',
-            direction: input.direction,
-            vehicleId: input.vehicleId,
-            details: `Duplicate telemetry event ${input.eventId} ignored (idempotent ingestion); original outcome was ${existing.outcome}`,
-            metadata: { eventId: input.eventId, originalOutcome: existing.outcome },
-          },
-        ]);
-        return { outcome: 'DUPLICATE' as const, state: entry.state };
-      }
-      const { outcome, audits } = this.engine.applyTelemetry(entry.state, input, Date.now());
-      await this.persist(junctionId, entry.state, audits, { input, outcome });
-      this.scheduleControllerAck(junctionId);
-      return { outcome, state: entry.state };
     });
   }
 
@@ -314,10 +458,12 @@ class JunctionRuntime {
   ): Promise<{ result: CommandResult; state: JunctionState }> {
     return this.enqueue(junctionId, async () => {
       const entry = this.entries.get(junctionId)!;
-      const { result, audits } = this.engine.applyCommand(entry.state, command, Date.now());
-      await this.persist(junctionId, entry.state, audits);
-      this.scheduleControllerAck(junctionId);
-      return { result, state: entry.state };
+      return this.commitMutation(entry, async () => {
+        const { result, audits } = this.engine.applyCommand(entry.state, command, Date.now());
+        await this.persist(junctionId, entry.state, audits);
+        this.scheduleControllerAck(junctionId);
+        return { result, state: entry.state };
+      });
     });
   }
 
@@ -336,6 +482,7 @@ class JunctionRuntime {
   ): Promise<JunctionState> {
     return this.enqueue(junctionId, async () => {
       const entry = this.entries.get(junctionId)!;
+      return this.commitMutation(entry, async () => {
       if (response === 'DELAYED_ACK') {
         entry.delayNextAckMs = delayMs ?? 5_000;
         await this.persist(junctionId, entry.state, [
@@ -381,6 +528,7 @@ class JunctionRuntime {
       await this.persist(junctionId, entry.state, audits);
       this.scheduleControllerAck(junctionId);
       return entry.state;
+      });
     });
   }
 
