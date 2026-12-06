@@ -55,21 +55,79 @@ function signalsAreSafe(signals: unknown): signals is Record<string, SignalState
  * internally unsafe (e.g. conflicting greens) must never be resumed:
  * init() replaces it with a FAIL_SAFE fallback instead (see below).
  */
+const VALID_AXES = ['NORTH_SOUTH', 'EAST_WEST'];
+const VALID_VEHICLE_TYPES = ['EMERGENCY', 'TRUCK', 'FORKLIFT', 'EMPLOYEE_VEHICLE'];
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNullableTimestamp(value: unknown): boolean {
+  return value === null || isFiniteNumber(value);
+}
+
+function isValidPendingCommand(value: unknown): boolean {
+  if (value === null) return true;
+  if (!isRecord(value)) return false;
+  return Number.isSafeInteger(value.id) && value.id > 0 &&
+    isFiniteNumber(value.sentAt) && isFiniteNumber(value.deadline) &&
+    value.deadline >= value.sentAt && signalsAreSafe(value.signals);
+}
+
+/**
+ * Validate the complete persisted shape before recovery. Treat JSON from the
+ * database as untrusted: a partially written/old/malformed snapshot must
+ * enter FAIL_SAFE rather than reaching engine code that assumes typed fields.
+ */
 export function isSafeRecoveredState(state: unknown): state is JunctionState {
-  if (!state || typeof state !== 'object') return false;
-  const s = state as Record<string, any>;
-  if (typeof s.name !== 'string') return false;
+  if (!isRecord(state)) return false;
+  const s = state;
+  if (typeof s.name !== 'string' || s.name.trim().length === 0) return false;
   if (!VALID_MODES.includes(s.mode) || !VALID_PHASES.includes(s.phase)) return false;
+  if (!VALID_AXES.includes(s.currentGreenAxis)) return false;
+  if (s.targetAxis !== null && !VALID_AXES.includes(s.targetAxis)) return false;
+  if (!isNullableTimestamp(s.phaseEndsAt) || !isNullableTimestamp(s.greenSince)) return false;
   if (!signalsAreSafe(s.desired) || !signalsAreSafe(s.actual)) return false;
-  if (!s.queues || typeof s.queues !== 'object') return false;
+  if (typeof s.desiredOverrideAllRed !== 'boolean') return false;
+  if (s.desiredOverrideAllRed && DIRECTIONS.some((d) => s.desired[d] !== 'RED')) return false;
+
+  if (!isRecord(s.queues) || !isRecord(s.firstWaitingAt) || !isRecord(s.lastSequence)) return false;
   for (const d of DIRECTIONS) {
     if (!Array.isArray(s.queues[d])) return false;
-    if (!s.lastSequence || typeof s.lastSequence[d] !== 'number') return false;
-    if (!(d in (s.firstWaitingAt ?? {}))) return false;
+    for (const item of s.queues[d]) {
+      if (!isRecord(item) || typeof item.vehicleId !== 'string' || item.vehicleId.length === 0) return false;
+      if (!VALID_VEHICLE_TYPES.includes(item.vehicleType) ||
+          !isFiniteNumber(item.arrivedAt) || !Number.isSafeInteger(item.sequenceNo)) return false;
+    }
+    if (!isFiniteNumber(s.lastSequence[d]) || !isNullableTimestamp(s.firstWaitingAt[d])) return false;
+    if (s.queues[d].length === 0 && s.firstWaitingAt[d] !== null) return false;
+    if (s.queues[d].length > 0 && s.firstWaitingAt[d] === null) return false;
   }
-  if (typeof s.commandSeq !== 'number' || typeof s.divergenceCount !== 'number') return false;
-  if (typeof s.controllerOnline !== 'boolean') return false;
-  if (typeof s.updatedAt !== 'number') return false;
+
+  if (!isValidPendingCommand(s.pendingCommand)) return false;
+  if (!Number.isSafeInteger(s.commandSeq) || s.commandSeq < 0 ||
+      !Number.isSafeInteger(s.divergenceCount) || s.divergenceCount < 0) return false;
+  if (s.pendingCommand && s.pendingCommand.id > s.commandSeq) return false;
+  if (typeof s.controllerOnline !== 'boolean' || !isNullableTimestamp(s.lastAckAt) ||
+      !isFiniteNumber(s.updatedAt)) return false;
+
+  if (s.manual !== null) {
+    if (!isRecord(s.manual) || !VALID_AXES.includes(s.manual.axis) ||
+        !DIRECTIONS.includes(s.manual.direction) || !isFiniteNumber(s.manual.requestedAt) ||
+        !isFiniteNumber(s.manual.expiresAt) || s.manual.expiresAt < s.manual.requestedAt) return false;
+  }
+  if (s.emergency !== null) {
+    if (!isRecord(s.emergency) || !DIRECTIONS.includes(s.emergency.direction) ||
+        !VALID_AXES.includes(s.emergency.axis) || typeof s.emergency.vehicleId !== 'string' ||
+        !isFiniteNumber(s.emergency.since) ||
+        !['AUTOMATIC', 'MANUAL'].includes(s.emergency.previousMode)) return false;
+  }
+  if (s.degradedReason !== null && typeof s.degradedReason !== 'string') return false;
+
   return true;
 }
 
