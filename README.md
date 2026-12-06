@@ -303,6 +303,12 @@ recovery path restored AUTOMATIC with desired = actual.
    starvation rate, 30 s threshold, hysteresis 5) are our concrete
    instantiation of the brief's four named components, documented in §2 so
    they can be judged and tuned.
+10. **Late clearances:** a `VEHICLE_CLEARED` whose `sequence_no` is older
+    than the direction's last applied sequence still applies when the
+    vehicle is currently queued and the sequence is newer than that
+    vehicle's arrival sequence — otherwise a late sensor report would
+    strand the vehicle in the queue forever; all other stale events are
+    rejected as `STALE_SEQUENCE` as documented in §2.
 
 ---
 
@@ -367,7 +373,7 @@ cd server && npm test        # vitest run
 
 | Suite | Covers | Tests |
 |---|---|---|
-| `tests/engine` | State machine, clearance boundaries (before/at/after deadlines, stalled-loop), desired-vs-actual, telemetry integrity, scheduler formula/fairness/starvation, emergency & manual arbitration, engine-level recovery | 32 |
+| `tests/engine` | State machine, clearance boundaries (before/at/after deadlines, stalled-loop), desired-vs-actual, telemetry integrity, scheduler formula/fairness/starvation, emergency & manual arbitration, engine-level recovery | 35 |
 | `tests/engine/actualConfirmation` | Confirmation semantics: ACK confirms only the pending command, bare ACK in FAIL_SAFE confirms nothing, duplicate ACK, NACK/timeout/OFFLINE unconfirming, restart re-confirmation, commanded FAIL_SAFE recovery | 9 |
 | `tests/runtime/ackRace` | ACK/NACK, OFFLINE-before-ACK, delayed ACK after timeout, superseded/unknown commands, ONLINE recovery, sequential commands, shutdown with pending timers | 9 |
 | `tests/runtime/actualConfirmation` | API-view truthfulness: FAIL_SAFE fallback, restart recovery and OFFLINE report actual as UNCONFIRMED (never in sync) until an ACK re-confirms | 4 |
@@ -376,7 +382,7 @@ cd server && npm test        # vitest run
 | `tests/runtime/concurrency` | Concurrent bursts, 8× duplicate storm, mixed operations, chain resilience after an exception, two junctions in parallel | 5 |
 | `tests/recovery` | Restart recovery at 8 crash points (GREEN, YELLOW + pending command, emergency, manual, FAIL_SAFE, corrupt state, unsafe state, idempotency) | 8 |
 | `tests/api` | HTTP contract: validation 400s, duplicate telemetry, raw-write rejection, missing junction 404, controller simulation, history filters | 13 |
-| **Total** | | **106 passing** |
+| **Total** | | **109 passing** |
 
 Runtime/API/recovery suites run against a faithful in-memory Prisma
 fake (lazy ops, staged atomic transactions, failure injection at exact

@@ -375,18 +375,36 @@ export class JunctionEngine {
 
     // Out-of-order protection: a sequence_no at or below the last applied
     // value for this direction is stale and must not mutate the queue again.
+    //
+    // Late-clear exception: a VEHICLE_CLEARED that is stale by that rule
+    // still applies when the vehicle is currently queued AND the clear's
+    // sequence_no is newer than the vehicle's own arrival sequence_no —
+    // the clear is genuine, just delivered after newer events on the same
+    // direction. Rejecting it would strand the vehicle in the queue
+    // forever (a phantom vehicle). The direction's lastSequence is NOT
+    // advanced for such a clear: the newer events already applied keep
+    // their ordering guarantee.
+    let lateClear = false;
     if (input.sequenceNo <= state.lastSequence[direction]) {
-      audits.push({
-        eventType: 'TELEMETRY_STALE_IGNORED',
-        direction,
-        vehicleId,
-        details: `${input.kind} for vehicle ${vehicleId} ignored: sequence_no ${input.sequenceNo} ≤ last applied ${state.lastSequence[direction]} on ${direction}`,
-        metadata: { sequenceNo: input.sequenceNo, lastSequence: state.lastSequence[direction] },
-      });
-      state.updatedAt = now;
-      return { outcome: 'STALE_SEQUENCE', audits };
+      if (input.kind === 'VEHICLE_CLEARED') {
+        const queued = state.queues[direction].find((v) => v.vehicleId === vehicleId);
+        lateClear = queued !== undefined && input.sequenceNo > queued.sequenceNo;
+      }
+      if (!lateClear) {
+        audits.push({
+          eventType: 'TELEMETRY_STALE_IGNORED',
+          direction,
+          vehicleId,
+          details: `${input.kind} for vehicle ${vehicleId} ignored: sequence_no ${input.sequenceNo} ≤ last applied ${state.lastSequence[direction]} on ${direction}`,
+          metadata: { sequenceNo: input.sequenceNo, lastSequence: state.lastSequence[direction] },
+        });
+        state.updatedAt = now;
+        return { outcome: 'STALE_SEQUENCE', audits };
+      }
     }
-    state.lastSequence[direction] = input.sequenceNo;
+    if (!lateClear) {
+      state.lastSequence[direction] = input.sequenceNo;
+    }
 
     if (input.kind === 'VEHICLE_ARRIVED') {
       const queue = state.queues[direction];
