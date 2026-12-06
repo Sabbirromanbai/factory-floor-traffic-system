@@ -89,6 +89,19 @@ export interface JunctionState {
   greenSince: number | null;
   desired: Record<DirectionName, SignalState>;
   actual: Record<DirectionName, SignalState>;
+  /**
+   * Whether `actual` is controller-confirmed physical state. True only
+   * once the controller has ACKed the command that produced `actual`
+   * (or at junction creation, where the controller is assumed in sync
+   * at birth — see createInitialState). Set false whenever confirmation
+   * is lost or cast into doubt: a restart (physical state during the
+   * outage is unknown), a divergence (ACK timeout / NACK), the
+   * controller going OFFLINE, or FAIL_SAFE fallback recovery. While
+   * false, `actual` holds the last confirmed values as *stale* data:
+   * it must never be presented as the current physical state until a
+   * fresh ACK re-confirms it.
+   */
+  actualConfirmed: boolean;
   /** When set, desired signals are forced to all-RED (DEGRADED / FAIL_SAFE). */
   desiredOverrideAllRed: boolean;
   queues: Record<DirectionName, QueuedVehicle[]>;

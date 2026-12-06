@@ -58,6 +58,8 @@ Response `200`:
   "phaseEndsAt": null,
   "desiredSignals": { "NORTH": "GREEN", "SOUTH": "GREEN", "EAST": "RED", "WEST": "RED" },
   "actualSignals":  { "NORTH": "GREEN", "SOUTH": "GREEN", "EAST": "RED", "WEST": "RED" },
+  "actualConfirmed": true,
+  "actualStatus": "CONFIRMED",
   "inSync": true,
   "directions": [
     {
@@ -86,9 +88,16 @@ Response `200`:
 
 Notes:
 
-- `desiredSignals` is what the state machine wants; `actualSignals` is what
-  the controller has confirmed. They differ only while a command is awaiting
-  ACK (`controller.pendingCommand` non-null) or during a fault.
+- `desiredSignals` is what the state machine wants; `actualSignals` is the
+  last state the controller confirmed. They differ while a command is
+  awaiting ACK (`controller.pendingCommand` non-null) or during a fault.
+- `actualConfirmed` / `actualStatus` say whether `actualSignals` may be
+  trusted as the CURRENT physical state. After a server restart, a
+  divergence (ACK timeout / NACK), an OFFLINE transition, or FAIL_SAFE
+  fallback recovery, the values are the last confirmed ones but flagged
+  `UNCONFIRMED` until a fresh ACK re-confirms them — matching values
+  alone do not make them current. `inSync` is true only when the values
+  match `desiredSignals` AND are confirmed.
 - `manual` (when active): `{ "axis", "direction", "expiresAt" }`.
 - `emergency` (when active): `{ "direction", "vehicleId", "since" }`.
 - `degradedReason` explains the current DEGRADED / FAIL_SAFE state.
@@ -206,6 +215,18 @@ command — the command stays pending and is re-scheduled for confirmation
 when the controller returns `ONLINE`. A response for a superseded or
 unknown command is ignored. A command timeout is never treated as
 success: it is a divergence (DEGRADED, then FAIL_SAFE).
+
+**Confirmation semantics (follow-up fix, 2026-12-06):** an ACK confirms
+*only* the command it answers. An ACK received with no command pending
+(stale, duplicate or spurious) is audited and ignored — it never copies
+`desiredSignals` into `actualSignals`. The response protocol carries no
+command ID, so the binding above is enforced by the runtime's
+scheduling discipline (exact pending-ID + ONLINE checks); a production
+PLC protocol should echo the command/sequence ID so the tie can be
+verified on the wire. Whenever confirmation is lost or in doubt —
+restart, divergence, OFFLINE, FAIL_SAFE fallback — the state view
+reports `actualStatus: "UNCONFIRMED"` with the last confirmed values
+until a fresh ACK restores `CONFIRMED`.
 
 ---
 

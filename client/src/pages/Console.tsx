@@ -183,7 +183,7 @@ export default function Console() {
         </div>
         <SignalHead actual={ds.actualSignal} desired={ds.desiredSignal} />
         <div className="arm-signals muted">
-          actual <StatusBadge value={ds.actualSignal} /> desired <StatusBadge value={ds.desiredSignal} />
+          actual{selected.actualConfirmed ? '' : ' (last confirmed)'} <StatusBadge value={ds.actualSignal} /> desired <StatusBadge value={ds.desiredSignal} />
         </div>
         <div className="vehicle-chips">
           {ds.vehicles.map((v) => (
@@ -273,9 +273,13 @@ export default function Console() {
             <div className="stat-card">
               <div className="stat-label">Desired vs actual</div>
               <div className="stat-value" style={{ fontSize: '1.3rem' }}>
-                {selected.inSync ? 'IN SYNC' : 'DIVERGED'}
+                {!selected.actualConfirmed ? 'UNCONFIRMED' : selected.inSync ? 'IN SYNC' : 'DIVERGED'}
               </div>
-              <div className="stat-label">last ACK {selected.controller.lastAckAt ? new Date(selected.controller.lastAckAt).toLocaleTimeString() : '—'}</div>
+              <div className="stat-label">
+                {selected.actualConfirmed
+                  ? `last ACK ${selected.controller.lastAckAt ? new Date(selected.controller.lastAckAt).toLocaleTimeString() : '—'}`
+                  : 'actual shows the last confirmed state — the controller has not re-confirmed it yet'}
+              </div>
             </div>
             <div className="stat-card">
               <div className="stat-label">Scheduler scores (NS vs EW)</div>

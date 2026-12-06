@@ -22,6 +22,12 @@ export interface JunctionState {
   phaseEndsAt: string | null;
   desiredSignals: Record<DirectionName, SignalState>;
   actualSignals: Record<DirectionName, SignalState>;
+  /** Whether actualSignals are controller-confirmed as the CURRENT
+   *  physical state. When false they are the last confirmed values
+   *  (stale) — e.g. after a restart, divergence or OFFLINE — and must
+   *  not be presented as the live physical state. */
+  actualConfirmed: boolean;
+  actualStatus: 'CONFIRMED' | 'UNCONFIRMED';
   inSync: boolean;
   directions: DirectionState[];
   scores: { NORTH_SOUTH: number; EAST_WEST: number };

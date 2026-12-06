@@ -264,6 +264,52 @@ describe('telemetry integrity', () => {
     assertStateInvariants(s, 'stale sequence');
   });
 
+  it('applies a late VEHICLE_CLEARED for a queued vehicle even when older than the direction last sequence', () => {
+    const engine = new JunctionEngine(CONFIG);
+    const s = fresh(engine);
+    arrive(engine, s, 'V1', 'TRUCK', 'NORTH', 1, T0 + 1);
+    arrive(engine, s, 'V2', 'TRUCK', 'NORTH', 5, T0 + 2);
+    expect(s.lastSequence.NORTH).toBe(5);
+    // Clear for V1 carries sequence 3: stale against the direction's last
+    // applied sequence (5), but newer than V1's own arrival sequence (1),
+    // so it is a genuine late clear and must apply — otherwise V1 would
+    // stay queued forever as a phantom vehicle.
+    expect(cleared(engine, s, 'V1', 'NORTH', 3, T0 + 3).outcome).toBe('APPLIED');
+    expect(s.queues.NORTH).toHaveLength(1);
+    expect(s.queues.NORTH[0].vehicleId).toBe('V2');
+    // The late clear must not rewind the direction's ordering guarantee.
+    expect(s.lastSequence.NORTH).toBe(5);
+    assertStateInvariants(s, 'late clear applied');
+  });
+
+  it('rejects a VEHICLE_CLEARED whose sequence is not newer than the vehicle arrival sequence', () => {
+    const engine = new JunctionEngine(CONFIG);
+    const s = fresh(engine);
+    arrive(engine, s, 'V1', 'TRUCK', 'NORTH', 4, T0 + 1);
+    arrive(engine, s, 'V2', 'TRUCK', 'NORTH', 6, T0 + 2);
+    // Sequence 3 is older than V1's arrival sequence (4): not a genuine
+    // late clear, so the normal stale rule still rejects it.
+    expect(cleared(engine, s, 'V1', 'NORTH', 3, T0 + 3).outcome).toBe('STALE_SEQUENCE');
+    // A clear carrying exactly the arrival sequence is also not newer.
+    expect(cleared(engine, s, 'V1', 'NORTH', 4, T0 + 4).outcome).toBe('STALE_SEQUENCE');
+    expect(s.queues.NORTH).toHaveLength(2);
+    assertStateInvariants(s, 'clear older than arrival rejected');
+  });
+
+  it('applies a duplicate VEHICLE_CLEARED only once', () => {
+    const engine = new JunctionEngine(CONFIG);
+    const s = fresh(engine);
+    arrive(engine, s, 'V1', 'TRUCK', 'NORTH', 1, T0 + 1);
+    expect(cleared(engine, s, 'V1', 'NORTH', 2, T0 + 2).outcome).toBe('APPLIED');
+    expect(s.queues.NORTH).toHaveLength(0);
+    // Exact redelivery of the same clear (same sequence): stale, no-op.
+    expect(cleared(engine, s, 'V1', 'NORTH', 2, T0 + 3).outcome).toBe('STALE_SEQUENCE');
+    // A second clear with a newer sequence: vehicle already gone, no-op.
+    expect(cleared(engine, s, 'V1', 'NORTH', 3, T0 + 4).outcome).toBe('NOT_QUEUED');
+    expect(s.queues.NORTH).toHaveLength(0);
+    assertStateInvariants(s, 'duplicate clear applied once');
+  });
+
   it('a vehicle cannot arrive twice or be cleared twice; queues never go negative', () => {
     const engine = new JunctionEngine(CONFIG);
     const s = fresh(engine);
