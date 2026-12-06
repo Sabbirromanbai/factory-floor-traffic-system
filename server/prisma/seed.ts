@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { PrismaClient, Prisma } from '@prisma/client';
 import { JunctionEngine } from '../src/engine/engine';
 import { loadEngineConfig } from '../src/config';
