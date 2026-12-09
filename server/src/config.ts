@@ -23,7 +23,7 @@ function ms(name: string, fallback: number): number {
 export function loadEngineConfig(): EngineConfig {
   return {
     yellowMs: ms('YELLOW_MS', 5_000),
-    allRedMs: ms('ALL_RED_MS', 3_000),
+    allRedMs: ms('ALL_RED_MS', 4_000),
     minGreenMs: ms('MIN_GREEN_MS', 8_000),
     maxGreenMs: ms('MAX_GREEN_MS', 30_000),
     ackTimeoutMs: ms('ACK_TIMEOUT_MS', 3_000),
