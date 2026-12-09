@@ -332,8 +332,8 @@ describe('scheduling', () => {
     arrive(engine, s, 'T1', 'TRUCK', 'EAST', 1, T0); // arrived at T0
     // At T0+10s: 3*1 + 10 (TRUCK) + 10 (wait) + 0 starvation = 23
     expect(engine.scoreAxis(s, 'EAST_WEST', T0 + 10_000)).toBe(23);
-    // At T0+40s: 3 + 10 + 40 + 2*(40-30) = 73
-    expect(engine.scoreAxis(s, 'EAST_WEST', T0 + 40_000)).toBe(73);
+    // At T0+40s: 3 + 10 + 40 + 3*(40-30) = 83
+    expect(engine.scoreAxis(s, 'EAST_WEST', T0 + 40_000)).toBe(83);
     expect(engine.scoreAxis(s, 'NORTH_SOUTH', T0 + 40_000)).toBe(0);
   });
 

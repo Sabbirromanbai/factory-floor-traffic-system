@@ -14,14 +14,16 @@ function ms(name: string, fallback: number): number {
  * Timing configuration for the domain engine.
  *
  * The defaults are the values mandated by the assessment brief:
- * YELLOW = 5s and ALL_RED = 2s clearance. Every value can be scaled down
+ * YELLOW = 5s and ALL_RED = 3s clearance. Every value can be scaled down
  * via environment variables so automated tests / demos can run the same
  * state machine faster without changing any logic.
  */
+// বাংলা নোট: সব timing (yellow, all-red, min/max green) এই এক জায়গায় থাকে — code-এর ভিতরে ছড়ানো না।
+// Interviewer timing change করতে বললে শুধু এই file-এই আসতে হবে।
 export function loadEngineConfig(): EngineConfig {
   return {
     yellowMs: ms('YELLOW_MS', 5_000),
-    allRedMs: ms('ALL_RED_MS', 2_000),
+    allRedMs: ms('ALL_RED_MS', 3_000),
     minGreenMs: ms('MIN_GREEN_MS', 8_000),
     maxGreenMs: ms('MAX_GREEN_MS', 30_000),
     ackTimeoutMs: ms('ACK_TIMEOUT_MS', 3_000),

@@ -39,6 +39,8 @@ import {
   otherAxis,
 } from './types';
 
+// বাংলা নোট: ALL_RED মানে চার দিকই RED — junction-এর সবচেয়ে safe অবস্থা।
+// Phase বদলের মাঝখানে আর fail-safe-এর সময় এই অবস্থা আসে।
 export const ALL_RED_SIGNALS: Record<DirectionName, SignalState> = {
   NORTH: 'RED',
   SOUTH: 'RED',
@@ -46,6 +48,9 @@ export const ALL_RED_SIGNALS: Record<DirectionName, SignalState> = {
   WEST: 'RED',
 };
 
+// বাংলা নোট: ⭐ এই project-এর সবচেয়ে important function।
+// Signal কখনো আলাদা করে set হয় না — সব signal শুধু এই function থেকে আসে, phase দেখে।
+// তাই দুই দিক একসাথে GREEN হওয়া impossible — এটাই main safety guarantee।
 export function signalsForPhase(phase: PhaseName): Record<DirectionName, SignalState> {
   switch (phase) {
     case 'NS_GREEN':
@@ -118,14 +123,16 @@ export class JunctionEngine {
    *             (EMERGENCY 40, TRUCK 10, FORKLIFT 6, EMPLOYEE_VEHICLE 3)
    *         + oldestWaitSeconds
    *         + starvationBonus, where
-   *             starvationBonus = 2 × max(0, oldestWaitSeconds − starvationThresholdS)
+   *             starvationBonus = 3 × max(0, oldestWaitSeconds − starvationThresholdS)
    *
    * The scheduler switches axes only when the challenger beats the incumbent
    * by more than SWITCH_HYSTERESIS, or the incumbent queue is empty, or the
    * incumbent has held green for maxGreenMs with traffic waiting opposite.
    */
-  static readonly SWITCH_HYSTERESIS = 5;
+  static readonly SWITCH_HYSTERESIS = 10; // বাংলা নোট: অন্য দিক এই পরিমাণ point-এ না হারালে green বদলায় না — signal ঘন ঘন switch হওয়া আটকায়। Interviewer এই value change করতে বলতে পারে।
 
+  // বাংলা নোট: score-এর formula = 3×গাড়ির সংখ্যা + priority point + wait করা second + starvation bonus।
+  // কোন দিক আগে green পাবে, এই score দিয়েই ঠিক হয়।
   scoreAxis(state: JunctionState, axis: Axis, now: number): number {
     const [d1, d2] = AXIS_DIRECTIONS[axis];
     const vehicles = [...state.queues[d1], ...state.queues[d2]];
@@ -136,8 +143,11 @@ export class JunctionEngine {
       0,
       (now - Math.min(...vehicles.map((v) => v.arrivedAt))) / 1000,
     );
+    // বাংলা নোট: ⭐ starvation bonus — কোনো দিক threshold (30 second)-এর বেশি wait করলে
+    // প্রতি extra second-এ bonus বাড়ে, যাতে কোনো গাড়ি বেশিক্ষণ আটকে না থাকে।
+    // Interviewer এই গুণটা (এখানে 3) বাড়াতে বা কমাতে বলতে পারে।
     const starvationBonus =
-      2 * Math.max(0, oldestWaitS - this.config.starvationThresholdS);
+      3 * Math.max(0, oldestWaitS - this.config.starvationThresholdS);
     return 3 * queueCount + prioritySum + oldestWaitS + starvationBonus;
   }
 
@@ -207,6 +217,8 @@ export class JunctionEngine {
    * ALL_RED → target green. If a clearance is already in progress, only the
    * target changes — the sequence is never shortcut.
    */
+  // বাংলা নোট: ⭐ green বদলানোর একমাত্র রাস্তা — সরাসরি green থেকে green হয় না।
+  // সবসময় এই sequence: GREEN → YELLOW (5s) → ALL_RED (3s) → নতুন GREEN।
   private beginTransitionTo(
     state: JunctionState,
     axis: Axis,
@@ -298,6 +310,8 @@ export class JunctionEngine {
       state.desired = next;
     }
     if (state.mode === 'FAIL_SAFE') {
+      // বাংলা নোট: controller বারবার reply (ACK) না দিলে junction FAIL_SAFE-এ যায় — সব RED থাকে,
+      // operator recovery না করা পর্যন্ত নতুন কোনো command পাঠানো হয় না।
       // FAIL_SAFE is terminal until an operator/controller recovery action:
       // do not keep re-issuing commands to a controller that is not
       // responding (that would spam both the controller and the audit log).
@@ -385,6 +399,9 @@ export class JunctionEngine {
     // advanced for such a clear: the newer events already applied keep
     // their ordering guarantee.
     let lateClear = false;
+    // বাংলা নোট: ⭐ duplicate event আটকানোর জায়গা — একই event দুইবার এলে (যেমন network retry)
+    // তার sequence number পুরনোটার সমান বা ছোট হয়, তখন সেটা ignore করা হয়।
+    // তাই একই গাড়ি কখনো দুইবার count হয় না।
     if (input.sequenceNo <= state.lastSequence[direction]) {
       if (input.kind === 'VEHICLE_CLEARED') {
         const queued = state.queues[direction].find((v) => v.vehicleId === vehicleId);
@@ -498,6 +515,8 @@ export class JunctionEngine {
         : state.mode === 'DEGRADED'
           ? 'AUTOMATIC'
           : state.mode;
+    // বাংলা নোট: ⭐ emergency preemption শুরু — emergency গাড়ি এলে বাকি সব নিয়ম pause হয়ে যায়,
+    // কিন্তু safety sequence (YELLOW → ALL_RED → GREEN) কখনো skip হয় না।
     state.emergency = { direction, axis, vehicleId, since: now, previousMode };
     audits.push({
       eventType: 'EMERGENCY_PREEMPTION',

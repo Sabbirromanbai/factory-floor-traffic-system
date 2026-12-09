@@ -85,7 +85,7 @@ describe('crash recovery', () => {
     const rtB = await restart(T0 + 9_000);
     const s = await rtB.getState(junctionId);
     expect(s.phase).toBe('ALL_RED'); // never resumes mid-yellow
-    expect(s.phaseEndsAt).toBe(T0 + 9_000 + 2_000); // full clearance restarted
+    expect(s.phaseEndsAt).toBe(T0 + 9_000 + 3_000); // full clearance restarted
     expect(s.pendingCommand).not.toBeNull();
     expect(s.pendingCommand!.id).toBeGreaterThan(oldCommandId); // fresh command
     const types = fakePrisma.db.audits.map((a) => a.eventType);
