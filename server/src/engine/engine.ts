@@ -129,7 +129,7 @@ export class JunctionEngine {
    * by more than SWITCH_HYSTERESIS, or the incumbent queue is empty, or the
    * incumbent has held green for maxGreenMs with traffic waiting opposite.
    */
-  static readonly SWITCH_HYSTERESIS = 10; // বাংলা নোট: অন্য দিক এই পরিমাণ point-এ না হারালে green বদলায় না — signal ঘন ঘন switch হওয়া আটকায়। Interviewer এই value change করতে বলতে পারে।
+  static readonly SWITCH_HYSTERESIS = 5; // বাংলা নোট: অন্য দিক এই পরিমাণ point-এ না হারালে green বদলায় না — signal ঘন ঘন switch হওয়া আটকায়। Interviewer এই value change করতে বলতে পারে।
 
   // বাংলা নোট: score-এর formula = 3×গাড়ির সংখ্যা + priority point + wait করা second + starvation bonus।
   // কোন দিক আগে green পাবে, এই score দিয়েই ঠিক হয়।
